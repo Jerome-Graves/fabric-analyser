@@ -1,3 +1,22 @@
+"""Camera-side calibration driver: intrinsics, homography, boundary, full build.
+
+This runs stages 1-3 and 5 of the calibration procedure (stage 4, machine
+zeroing, lives in ``calibrate_machine.py``). See ``../docs/CALIBRATION.md`` for
+the full write-up.
+
+Usage::
+
+    python run_calibration.py --mode all          # capture + calculate + build
+    python run_calibration.py --mode all --reuse  # reuse existing images
+    python run_calibration.py --mode calculate_intrinsics
+
+``--mode`` selects a single stage or ``all``; each stage either *captures*
+images (prompting you to insert the checkerboard or yellow sample) or
+*calculates* a ``.npz`` from images already on disk. ``--reuse`` skips capture
+and computes from existing images. All paths and parameters come from
+``config/calibration_config.json``.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -19,6 +38,8 @@ from src.ImageTools import CameraConfig
 
 
 def _backend_from_config(value):
+    """Map an OpenCV backend name (e.g. "CAP_DSHOW") to its integer flag;
+    pass through an int or None; unknown names -> None."""
     if value is None:
         return None
     if isinstance(value, int):
@@ -37,6 +58,8 @@ def _backend_from_config(value):
 
 
 def build_cam_cfg(section: dict) -> CameraConfig:
+    """Build a CameraConfig from a config section, applying sensible defaults
+    for any missing camera fields."""
     return CameraConfig(
         camera_index=int(section.get("camera_index", 1)),
         backend=_backend_from_config(section.get("camera_backend", None)),
@@ -75,6 +98,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Config has one section per stage: intrinsics, homography (optional), boundary.
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     intr = cfg["intrinsics"]
     hom = cfg.get("homography", None)

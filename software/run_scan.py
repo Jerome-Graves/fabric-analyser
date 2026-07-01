@@ -1,3 +1,17 @@
+"""Run a specimen scan from ``config/scan_config.json``.
+
+Usage::
+
+    python run_scan.py
+
+Loads the JSON config into a :class:`ScanConfig` and calls
+:func:`src.ScanPipeline.run_scan`, which captures and/or processes frames
+depending on the config ``mode`` ("capture_only" | "process_only" | "all").
+Edit ``config/scan_config.json`` to change the pose grid, camera, light level,
+or which calibration file to load -- no code changes needed. For interactive
+acquisition with a live preview, use ``GUI_OM.py`` instead.
+"""
+
 from __future__ import annotations
 
 import json
@@ -9,6 +23,8 @@ from src.ScanPipeline import ScanConfig, run_scan
 
 
 def _backend_from_config(value):
+    """Map an OpenCV backend name from the config (e.g. "CAP_DSHOW") to its
+    integer flag. Accepts an int or None unchanged; unknown names -> None."""
     if value is None:
         return None
     if isinstance(value, int):
@@ -27,6 +43,7 @@ def _backend_from_config(value):
 
 
 def main() -> None:
+    """Read the scan config JSON, build a ScanConfig, and run the scan."""
     cfg_json = json.loads(Path("config/scan_config.json").read_text(encoding="utf-8"))
     cfg = ScanConfig(
         mode=str(cfg_json.get("mode", "all")),

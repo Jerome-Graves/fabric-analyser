@@ -1,5 +1,24 @@
 """GUI_Process.py — standalone post-processing GUI for completed scans.
 
+A Tkinter GUI to re-process an existing scan folder offline, with no camera
+or gimbal hardware attached. The operator picks a scan output folder (which
+must contain a ``raw/`` subfolder) and a calibration ``.npz`` file, sets the
+rectified size / intrinsics / homography options, and the ``process_only``
+pipeline runs on a background thread while the log and progress bar update
+live on the main thread.
+
+If the chosen folder contains a ``scan_settings.json`` (written by the
+acquisition GUI), its hardware options are used to pre-fill the fields.
+
+Launch:
+    python GUI_Process.py
+(run from the ``software`` directory so ``src`` resolves).
+
+Dependencies:
+    - Tkinter (stdlib) for the UI
+    - ``src.ScanPipeline`` for ``run_scan`` (imported lazily-guarded; if the
+      import fails the GUI still opens and reports the error)
+
 Runs the process_only pipeline on an existing scan folder.
 No camera or gimbal hardware needed.
 Data root: D:\
@@ -48,6 +67,13 @@ except ImportError as _e:
 
 
 class _QueueWriter:
+    """File-like stdout replacement that tees output to a queue.
+
+    Everything written is pushed to ``q`` so the main-thread poll loop can
+    render it in the log panel, and (if given) also forwarded to the original
+    stream. Lets the worker thread ``print`` freely without touching Tk.
+    """
+
     def __init__(self, q: queue.Queue, fallback=None):
         self._q  = q
         self._fb = fallback
@@ -70,6 +96,13 @@ class _QueueWriter:
 
 
 class ProcessGUI:
+    """Main window: folder/calibration pickers, options, log, and progress bar.
+
+    Constructing an instance builds the UI and enters the Tk main loop. The
+    processing pipeline runs on a worker thread; the worker communicates back
+    only through the log queue, the shared ``ScanProgress``, and the stop event.
+    """
+
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Scan Image Processor")
@@ -96,6 +129,7 @@ class ProcessGUI:
 
     # ── UI construction ───────────────────────────────────────────────
     def _build_ui(self):
+        """Construct and lay out every Tk widget (called once from __init__)."""
         root = self.root
 
         # ── header ──────────────────────────────────────────────────
@@ -207,6 +241,8 @@ class ProcessGUI:
 
     # ── browse helpers ────────────────────────────────────────────────
     def _browse_folder(self):
+        """Browse for the scan output folder; on selection, pre-fill from any
+        scan_settings.json it contains."""
         path = tkinter.filedialog.askdirectory(
             title="Select scan output folder (must contain a raw/ subfolder)",
             initialdir=DATA_FOLDER,
@@ -216,6 +252,7 @@ class ProcessGUI:
             self._try_load_settings(Path(path))
 
     def _browse_cal(self):
+        """Browse for the calibration .npz file and store it in the field."""
         path = tkinter.filedialog.askopenfilename(
             title="Select calibration .npz file",
             initialdir=str(_HERE / "calibration/out"),
@@ -258,6 +295,10 @@ class ProcessGUI:
 
     # ── start / stop ──────────────────────────────────────────────────
     def _start(self):
+        """START button: validate the folder (must contain raw/), build a
+        ``process_only`` ScanConfig from the fields, toggle the buttons, and
+        launch the worker thread. Hardware fields are set to inert defaults
+        since no hardware is used in this mode."""
         if not _PIPELINE_OK:
             tkinter.messagebox.showerror("Import error", _PIPELINE_ERR)
             return
@@ -320,10 +361,13 @@ class ProcessGUI:
         self._proc_thread.start()
 
     def _stop(self):
+        """STOP button: signal the worker to halt at its next check point."""
         self._stop_event.set()
         self._status_var.set("Stopping…")
 
     def _worker(self, cfg: ScanConfig):
+        """Worker thread: run the processing pipeline, then mark progress
+        ``done`` so the poll loop re-enables the buttons. Never touches Tk."""
         try:
             run_scan(cfg, stop_event=self._stop_event, progress=self._progress)
         except Exception as e:
@@ -334,6 +378,9 @@ class ProcessGUI:
 
     # ── poll loop ─────────────────────────────────────────────────────
     def _poll(self):
+        """Main-thread heartbeat (re-armed every 250 ms): drain the log queue,
+        update the progress bar from ScanProgress, and on completion re-enable
+        the buttons and reset the phase to idle."""
         try:
             while True:
                 self._log_append(self._log_queue.get_nowait())
@@ -359,12 +406,14 @@ class ProcessGUI:
         self.root.after(250, self._poll)
 
     def _log_append(self, text: str):
+        """Append text to the read-only log widget and scroll to the end."""
         self._log_txt.configure(state="normal")
         self._log_txt.insert("end", text)
         self._log_txt.see("end")
         self._log_txt.configure(state="disabled")
 
     def _tk_exc(self, exc, val, tb):
+        """Show uncaught Tk-callback exceptions in a messagebox (never via stderr)."""
         msg = "".join(traceback.format_exception(exc, val, tb))
         print(f"ERROR: {val}")
         tkinter.messagebox.showerror("Unexpected error", msg[:1000])

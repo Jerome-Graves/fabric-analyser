@@ -1,3 +1,38 @@
+"""Camera I/O and per-frame geometry for the fabric-analyser optical instrument.
+
+This module sits one level below ``ScanPipeline`` in the software stack and is
+also consumed by ``CalibrationTools``. It owns everything to do with getting a
+repeatable image off the camera and turning that raw frame into a rectified,
+masked view of the circular specimen ring.
+
+Responsibilities grouped roughly by section below:
+
+* Calibration data containers -- :class:`CameraConfig`, :class:`FrozenCameraSettings`,
+  :class:`DiskDetectionResult`, :class:`ProcessResult`, and :class:`SystemCalibration`
+  (the persisted calibration bundle: intrinsics, per-pose homography table,
+  boundary-ellipse table and global crop model).
+* Camera I/O -- :func:`open_camera`, :func:`stabilise_camera_settings`,
+  :func:`capture_single_frame`, :func:`flush_frames`. These open the device,
+  auto-settle then *freeze* exposure/gain/focus/white-balance so successive
+  captures are photometrically comparable, and pull single frames on demand.
+* Specimen-ring detection -- :func:`detect_disk_simple` and
+  :func:`refine_disk_using_rim` locate the circular specimen boundary as an
+  ellipse (it appears elliptical when the sample is tilted under the camera).
+* Geometry / pipeline -- undistort -> homography -> rectify -> mask. The
+  top-level entry points are :func:`process_frame_with_pipeline` (operate on an
+  already-captured frame) and :func:`process_pose_image` (capture then process).
+
+Coordinate / angle conventions used throughout:
+
+* Images are OpenCV BGR ``np.ndarray`` with shape ``(h, w, 3)``; pixel access is
+  ``img[y, x]`` (row, column).
+* Ellipse angles are the major-axis orientation in degrees, periodic modulo 180
+  (a bare ellipse fit cannot distinguish an axis from its 180-degree reverse);
+  the known gimbal pose is used to resolve that ambiguity when a *directed*
+  angle is needed.
+* Gimbal pose is described by (yaw, pitch, roll) in degrees.
+"""
+
 from __future__ import annotations
 
 import time
@@ -10,8 +45,23 @@ import cv2
 import numpy as np
 
 
+# ======================================================================
+# Calibration / result data containers
+# ======================================================================
+
+
 @dataclass
 class CameraConfig:
+    """Static configuration for opening and settling the camera.
+
+    Bundles the requested capture format (index/resolution/fps), the initial
+    focus and white-balance targets, and the various warm-up / settle / flush
+    durations used by :func:`open_camera` and :func:`stabilise_camera_settings`
+    to let the sensor stabilise before its settings are frozen. The optional
+    ``manual_*_override`` fields force a specific exposure/gain/focus instead of
+    accepting the camera's auto-settled value.
+    """
+
     camera_index: int = 1
     width: int = 1280
     height: int = 720
@@ -35,6 +85,13 @@ class CameraConfig:
 
 @dataclass
 class FrozenCameraSettings:
+    """Snapshot of the camera settings after auto-settle, once they are locked.
+
+    Returned by :func:`stabilise_camera_settings`. The ``*_readback`` fields are
+    the auto-mode flags read back from the driver (e.g. auto-exposure/focus/WB
+    on or off) so callers can verify the manual locks actually took effect.
+    """
+
     exposure: Optional[float]
     gain: Optional[float]
     focus: Optional[float]
@@ -46,6 +103,15 @@ class FrozenCameraSettings:
 
 @dataclass
 class DiskDetectionResult:
+    """A detected specimen-ring boundary, described as a filled ellipse.
+
+    ``center_xy`` and ``radius_px`` give the coarse circular description while
+    ``ellipse_axes_px`` (major, minor diameters) and ``ellipse_angle_deg``
+    (major-axis orientation, modulo 180) give the full ellipse. ``contour`` is
+    the boundary polygon, ``mask`` is a filled uint8 mask of the interior, and
+    ``score`` is a detector-specific confidence/quality value.
+    """
+
     center_xy: Tuple[float, float]
     radius_px: float
     contour: np.ndarray
@@ -58,6 +124,14 @@ class DiskDetectionResult:
 
 @dataclass
 class ProcessResult:
+    """Output of the per-frame pipeline (:func:`process_frame_with_pipeline`).
+
+    Carries the untouched ``raw_frame``, a ``debug_overlay`` annotated with the
+    detected disk, and (when detection succeeds) the ``rectified_frame`` and
+    ``masked_frame`` plus the :class:`DiskDetectionResult`. ``disk_found`` and
+    ``error_message`` report whether processing succeeded and why not.
+    """
+
     raw_frame: np.ndarray
     debug_overlay: np.ndarray
     rectified_frame: Optional[np.ndarray]
@@ -68,6 +142,27 @@ class ProcessResult:
 
 
 class SystemCalibration:
+    """Persisted calibration bundle for the instrument, loaded from a ``.npz`` file.
+
+    Holds the pieces needed to turn a raw frame at a known gimbal pose into a
+    rectified, centred view of the specimen ring:
+
+    * camera intrinsics (``camera_matrix``, ``dist_coeffs``, ``image_size``) for
+      lens undistortion;
+    * ``homography_pose_table`` -- per-(pitch, roll) perspective transforms that
+      flatten the tilted sample plane. On construction this is turned into a
+      bilinear grid interpolator when the calibration poses form a regular grid,
+      otherwise a degree-3 polynomial model, so any pose can be queried even if
+      it was not calibrated exactly;
+    * ``boundary_pose_table`` -- per-pose boundary-ellipse parameters;
+    * ``global_crop_model`` -- how to centre and circularly crop the rectified
+      frame;
+    * assorted angle conventions (``yaw_sign``, ``camera_mount_offset_deg``,
+      ``axis_rotation_mode``, ``ellipse_reference_angle_deg``).
+
+    Use :meth:`load` / :meth:`save` for disk round-trips.
+    """
+
     def __init__(
         self,
         camera_matrix: Optional[np.ndarray] = None,
@@ -102,6 +197,12 @@ class SystemCalibration:
 
     @classmethod
     def load(cls, path: str | Path) -> "SystemCalibration":
+        """Load a calibration bundle from a ``.npz`` file written by :meth:`save`.
+
+        Tables (homography/boundary/global-crop) are stored as JSON strings
+        under ``*_json`` keys; legacy object-array keys are also accepted as a
+        fallback. Missing/empty entries decode to ``None`` or empty containers.
+        """
         data = np.load(str(path), allow_pickle=True)
         width = int(data["image_width"]) if "image_width" in data and int(data["image_width"]) >= 0 else None
         height = int(data["image_height"]) if "image_height" in data and int(data["image_height"]) >= 0 else None
@@ -156,6 +257,11 @@ class SystemCalibration:
         )
 
     def save(self, path: str | Path, extra: Optional[dict[str, Any]] = None) -> None:
+        """Write this calibration to a ``.npz`` file (round-trips with :meth:`load`).
+
+        Tables are serialised to JSON strings; ``extra`` lets callers stash
+        additional named arrays/values into the same archive.
+        """
         payload = {
             "camera_matrix": self.camera_matrix if self.camera_matrix is not None else np.empty((0, 0)),
             "dist_coeffs": self.dist_coeffs if self.dist_coeffs is not None else np.empty((0,)),
@@ -443,6 +549,11 @@ class SystemCalibration:
         return H, out_w, out_h
 
     def lookup_boundary_ellipse(self, yaw_deg: float, pitch_deg: float, roll_deg: float) -> Optional[dict[str, float]]:
+        """Return the boundary-ellipse table row nearest the given pose.
+
+        Nearest is by squared Euclidean distance in (yaw, pitch, roll) degrees;
+        returns ``None`` if the boundary table is empty.
+        """
         if not self.boundary_pose_table:
             return None
         best = None
@@ -458,6 +569,11 @@ class SystemCalibration:
 
 
     def lookup_homography_pose(self, yaw_deg: float, pitch_deg: float, roll_deg: float) -> Optional[dict[str, Any]]:
+        """Return a copy of the homography table row nearest the given pose.
+
+        Nearest is by squared Euclidean distance in (yaw, pitch, roll) degrees;
+        returns ``None`` if the homography table is empty.
+        """
         if not self.homography_pose_table:
             return None
         best = None
@@ -472,6 +588,8 @@ class SystemCalibration:
         return dict(best) if best is not None else None
 
     def _pose_key_distance(self, row: dict[str, Any], yaw_deg: float, pitch_deg: float, roll_deg: float) -> float:
+        # L1 (Manhattan) distance in degrees between a table row's target pose
+        # and the query pose; used to rank neighbours for interpolation.
         return float(
             abs(float(row.get("yaw_target_deg", 0.0)) - yaw_deg)
             + abs(float(row.get("pitch_target_deg", 0.0)) - pitch_deg)
@@ -479,10 +597,20 @@ class SystemCalibration:
         )
 
     def lookup_boundary_pose(self, yaw_deg: float, pitch_deg: float, roll_deg: float) -> Optional[dict[str, float]]:
+        """Return boundary-ellipse parameters for a pose, interpolating if needed.
+
+        An exact (yaw, pitch, roll) match is returned verbatim (tagged
+        ``lookup_source="table_exact"``). Otherwise the up-to-4 nearest rows
+        (preferring rows at the same yaw) are blended with inverse-distance
+        weights: scalar fields are averaged, and the ellipse angle is averaged
+        on the doubled angle (to respect its 180-degree periodicity) then halved
+        back. The blended result is tagged ``"table_interpolated"``.
+        """
         if not self.boundary_pose_table:
             return None
 
         rows = [dict(r) for r in self.boundary_pose_table]
+        # Prefer an exact pose match; fall back to inverse-distance interpolation.
         exact = [r for r in rows if float(r.get("yaw_target_deg", 0.0)) == yaw_deg and float(r.get("pitch_target_deg", 0.0)) == pitch_deg and float(r.get("roll_target_deg", 0.0)) == roll_deg]
         if exact:
             out = dict(exact[0])
@@ -511,6 +639,9 @@ class SystemCalibration:
         for key in ["center_x_px", "center_y_px", "major_diam_px", "minor_diam_px", "circle_radius_mm"]:
             vals = [float(r.get(key, 0.0)) for r in neighbours]
             out[key] = float(sum(w * v for w, v in zip(weights, vals)))
+        # Average the ellipse angle on the doubled angle: an axis at theta and at
+        # theta+180 are equivalent, so doubling maps both to the same direction
+        # before the circular mean, then we halve back into 0..180.
         for w, r in zip(weights, neighbours):
             ang = np.deg2rad(float(r.get("ellipse_angle_deg", 0.0)) * 2.0)
             angle_sin += w * np.sin(ang)
@@ -520,6 +651,7 @@ class SystemCalibration:
         return out
 
     def get_global_crop_model(self) -> Optional[dict[str, Any]]:
+        """Return a copy of the global crop model, or ``None`` if unset."""
         if not self.global_crop_model:
             return None
         return dict(self.global_crop_model)
@@ -554,6 +686,12 @@ class SystemCalibration:
     '''
 
     def undistort(self, image_bgr: np.ndarray, crop: bool = False) -> np.ndarray:
+        """Remove lens distortion using the calibrated intrinsics.
+
+        Returns a copy unchanged if no intrinsics are loaded. Reuses the original
+        camera matrix as the output matrix (no re-scaling/cropping); the ``crop``
+        argument is accepted for API compatibility but not used here.
+        """
         if self.camera_matrix is None or self.dist_coeffs is None:
             return image_bgr.copy()
 
@@ -567,11 +705,21 @@ class SystemCalibration:
 
         return undistorted
 
+# ======================================================================
+# Camera I/O: open, settle/freeze, capture
+# ======================================================================
+
+
 def ensure_dir(path: Path) -> None:
+    """Create ``path`` (and any missing parents) if it does not already exist."""
     path.mkdir(parents=True, exist_ok=True)
 
 
 def save_webp(path: Path, image_bgr: np.ndarray, quality: int = 100) -> None:
+    """Write a BGR image to ``path`` as WebP, creating the parent directory.
+
+    Raises ``RuntimeError`` if OpenCV fails to encode/write the file.
+    """
     path = Path(path)
     ensure_dir(path.parent)
     ok = cv2.imwrite(str(path), image_bgr, [cv2.IMWRITE_WEBP_QUALITY, quality])
@@ -580,11 +728,24 @@ def save_webp(path: Path, image_bgr: np.ndarray, quality: int = 100) -> None:
 
 
 def flush_frames(cap: cv2.VideoCapture, n: int) -> None:
+    """Read and discard ``n`` frames to drain the driver's buffered pipeline.
+
+    Used after changing camera settings so subsequent captures reflect the new
+    state rather than stale buffered frames.
+    """
     for _ in range(max(0, int(n))):
         cap.read()
 
 
 def open_camera(cfg: CameraConfig) -> cv2.VideoCapture:
+    """Open the camera described by ``cfg`` and configure its capture format.
+
+    Tries the configured backend first, then falls back through DSHOW/MSMF/ANY,
+    verifying each candidate can actually grab frames (some backends report
+    opened but never stream). Once open, sets resolution/fps/FOURCC and the
+    initial focus/white-balance, warms up and flushes. Returns the live
+    ``cv2.VideoCapture``; raises ``RuntimeError`` if no backend works.
+    """
     print(f"Opening camera index {cfg.camera_index}...")
 
     backend_candidates = []
@@ -685,6 +846,7 @@ def open_camera(cfg: CameraConfig) -> cv2.VideoCapture:
 
 
 def _safe_get(cap: cv2.VideoCapture, prop: int) -> Optional[float]:
+    """Read a ``cv2.CAP_PROP_*`` property, returning ``None`` on any failure."""
     try:
         v = cap.get(prop)
         if v is None:
@@ -698,8 +860,19 @@ def stabilise_camera_settings(
     cap: cv2.VideoCapture,
     cfg: CameraConfig,
 ) -> FrozenCameraSettings:
+    """Let the camera auto-adjust, then lock its settings for repeatable capture.
+
+    Runs auto-exposure/white-balance (and optionally autofocus) for a settle
+    period, reads back the values the camera converged on, then switches those
+    controls to manual and writes the settled (or ``cfg.manual_*_override``)
+    values back so they stay fixed across every subsequent capture. Returns the
+    frozen values as :class:`FrozenCameraSettings`. Every driver ``set`` is
+    wrapped in try/except because not all backends expose all properties.
+    """
     print("Starting camera auto-settle...")
 
+    # 0.75 is the V4L2/DSHOW magic value for "auto exposure ON"; 0.25 (below)
+    # means "manual/auto OFF". These are driver conventions, not fractions.
     try:
         cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
     except Exception:
@@ -726,9 +899,12 @@ def stabilise_camera_settings(
             except Exception:
                 pass
 
+    # Wait for the auto algorithms to converge, then flush stale buffered frames
+    # so the read-back below reflects the settled state.
     time.sleep(cfg.auto_settle_seconds)
     flush_frames(cap, cfg.auto_settle_flush_frames)
 
+    # Read back what the camera converged on so we can pin these values manually.
     exposure = _safe_get(cap, cv2.CAP_PROP_EXPOSURE)
     gain = _safe_get(cap, cv2.CAP_PROP_GAIN)
     focus = _safe_get(cap, cv2.CAP_PROP_FOCUS)
@@ -806,6 +982,11 @@ def stabilise_camera_settings(
 
 
 def capture_single_frame(cap: cv2.VideoCapture, flush_count: int = 5) -> np.ndarray:
+    """Read ``flush_count`` frames and return the last, discarding stale buffers.
+
+    Reading several frames flushes the driver's queue so the returned frame is
+    current. Raises ``RuntimeError`` if the final read fails.
+    """
     frame = None
     ok = False
     for _ in range(max(1, int(flush_count))):
@@ -815,11 +996,22 @@ def capture_single_frame(cap: cv2.VideoCapture, flush_count: int = 5) -> np.ndar
     return frame
 
 
+# ======================================================================
+# Specimen-ring (disk) detection and geometry helpers
+# ======================================================================
+
+
 def map_sample_axes_to_gimbal(
     pitch_target_deg: float,
     roll_target_deg: float,
     rotation_mode: str = "cw90",
 ) -> tuple[float, float]:
+    """Convert sample-frame (pitch, roll) into gimbal-frame (pitch, roll).
+
+    The camera can be mounted rotated relative to the sample stage; this applies
+    the fixed 0/90/180-degree remap named by ``rotation_mode`` (``"none"``,
+    ``"cw90"``, ``"ccw90"``, ``"180"``). Raises ``ValueError`` on an unknown mode.
+    """
     if rotation_mode == "none":
         return pitch_target_deg, roll_target_deg
     if rotation_mode == "cw90":
@@ -832,6 +1024,11 @@ def map_sample_axes_to_gimbal(
 
 
 def _threshold_nonblack_region(gray: np.ndarray) -> np.ndarray:
+    """Return a filled mask of the non-black (valid image) region of ``gray``.
+
+    Thresholds away near-zero (border) pixels, morphologically closes/opens to
+    remove speckle, then fills the external contours so interior holes are kept.
+    """
     _, mask = cv2.threshold(gray, 5, 255, cv2.THRESH_BINARY)
     kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
@@ -845,6 +1042,11 @@ def _threshold_nonblack_region(gray: np.ndarray) -> np.ndarray:
 
 
 def _fit_major_axis_ellipse(contour: np.ndarray) -> tuple[tuple[float, float], tuple[float, float], float]:
+    """Fit an ellipse to ``contour`` and return ((cx, cy), (major, minor), angle).
+
+    Normalises OpenCV's fit so the first axis is always the *major* diameter and
+    the returned angle is that of the major axis, wrapped to 0..180 degrees.
+    """
     ((x, y), (d1, d2), angle_deg) = cv2.fitEllipse(contour)
     if d1 >= d2:
         major = float(d1)
@@ -858,10 +1060,12 @@ def _fit_major_axis_ellipse(contour: np.ndarray) -> tuple[tuple[float, float], t
 
 
 def _wrap_to_180_deg(angle_deg: float) -> float:
+    """Wrap an angle into the half-open range (-180, 180] degrees."""
     return float((angle_deg + 180.0) % 360.0 - 180.0)
 
 
 def _signed_angle_diff_deg(a_deg: float, b_deg: float) -> float:
+    """Return ``a - b`` as a signed angle wrapped to (-180, 180] degrees."""
     return _wrap_to_180_deg(float(a_deg) - float(b_deg))
 
 
@@ -905,6 +1109,12 @@ def disk_result_from_ellipse_params(
     ellipse_angle_deg: float,
     image_shape: Tuple[int, int],
 ) -> Optional[DiskDetectionResult]:
+    """Build a :class:`DiskDetectionResult` from explicit ellipse parameters.
+
+    Rasterises the ellipse into a filled mask sized to ``image_shape``, extracts
+    its contour, and fills in the ``score`` as the ellipse area. Returns ``None``
+    if either axis is degenerately small (<= 2 px).
+    """
     h, w = image_shape[:2]
     major = float(max(major_diam_px, minor_diam_px))
     minor = float(min(major_diam_px, minor_diam_px))
@@ -939,7 +1149,21 @@ def disk_result_from_ellipse_params(
 
 
 def detect_disk_simple(image_bgr: np.ndarray) -> Optional[DiskDetectionResult]:
+    """Detect the circular specimen ring in a frame as an ellipse.
+
+    Two-stage detector:
+
+    1. Sweep brightness thresholds to find a bright blob, fit a seed ellipse and
+       score candidates by area, fill ratio and closeness to image centre.
+    2. From the seed centre, cast radial rays and pick the strongest edge (radial
+       gradient + gradient magnitude + inner/outer contrast) on each ray to
+       sample the outer rim, robustly reject outliers, and refit the ellipse.
+
+    Falls back to the seed ellipse if too few rim points are found, and returns
+    ``None`` if no plausible blob exists at all. Result angles are in 0..180.
+    """
     h, w = image_bgr.shape[:2]
+    # Grayscale + blur: detection works on intensity edges, colour is irrelevant.
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (9, 9), 1.5)
 
@@ -985,6 +1209,7 @@ def detect_disk_simple(image_bgr: np.ndarray) -> Optional[DiskDetectionResult]:
     cx, cy, major0, minor0, angle0, seed_contour = best
 
     # Step 2: sample the OUTER rim directly with radial searches from the seed center.
+    # Sobel gives per-pixel image gradients (gx, gy) used to score edge strength.
     gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
 
@@ -1059,6 +1284,8 @@ def detect_disk_simple(image_bgr: np.ndarray) -> Optional[DiskDetectionResult]:
     pts = np.array(points, dtype=np.float32)
     strengths = np.array(strengths, dtype=np.float32)
 
+    # Robust outlier rejection: keep rim points whose radius is within a
+    # MAD-based band of the median radius, and drop the weakest 35% of edges.
     radii = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
     med_r = np.median(radii)
     mad_r = np.median(np.abs(radii - med_r)) + 1e-6
@@ -1114,6 +1341,17 @@ def refine_disk_using_rim(
     num_angles: int = 360,
     max_fractional_shift: float = 0.18,
 ) -> Optional[DiskDetectionResult]:
+    """Refine an existing disk detection by resampling the rim along its normal.
+
+    Given ``initial_disk``, walk each predicted rim point along the local ellipse
+    normal (+/- ``search_half_width_px``) and snap to the strongest gradient edge,
+    then robustly refit the ellipse. The refined result is *rejected* (returning
+    the original ``initial_disk``) if it would move the centre more than
+    ``max_fractional_shift`` of the semi-axis, or rescale the axes outside
+    0.82..1.18, or if too few good edge points are found. This keeps a single bad
+    frame from blowing up the fit. Returns ``None`` only if ``initial_disk`` is
+    ``None``.
+    """
     if initial_disk is None:
         return None
 
@@ -1239,11 +1477,22 @@ def refine_disk_using_rim(
 
 
 
+# ======================================================================
+# Rectification, cropping and the per-frame processing pipeline
+# ======================================================================
+
+
 def draw_disk_debug_overlay(
     image_bgr: np.ndarray,
     disk_result: Optional[DiskDetectionResult] = None,
     source_label: str = "table",
 ) -> np.ndarray:
+    """Return a copy of ``image_bgr`` annotated with the detected disk.
+
+    Draws an image-centre cross plus, if a disk is given, its contour, ellipse
+    outline and centre dot, with a green/red status label naming
+    ``source_label``. Purely diagnostic; does not modify the input.
+    """
     out = image_bgr.copy()
 
     h, w = out.shape[:2]
@@ -1275,6 +1524,10 @@ def draw_disk_debug_overlay(
 
 
 def _rotate_image_about_centre(image_bgr: np.ndarray, rotation_deg: float) -> np.ndarray:
+    """Rotate an image about its own centre by ``rotation_deg`` (cubic, black fill).
+
+    Returns the input unchanged when the rotation is negligible.
+    """
     if abs(rotation_deg) < 1e-12:
         return image_bgr
     h, w = image_bgr.shape[:2]
@@ -1301,6 +1554,17 @@ def rectify_from_disk(
     ellipse_reference_angle_deg: float = 0.0,
     remove_ellipse_rotation: bool = True,
 ) -> np.ndarray:
+    """Warp the detected (elliptical) specimen ring into a centred circle.
+
+    Builds a 4-point perspective transform mapping the ellipse's major/minor
+    axis endpoints onto a circle of radius ``0.48 * out_size`` centred in an
+    ``out_size``-square output, undoing the foreshortening from sample tilt.
+    Then applies an in-plane rotation combining the camera mount offset, the
+    yaw reference (scaled by ``yaw_sign``) and -- when
+    ``remove_ellipse_rotation`` is set -- the residual ellipse-axis rotation
+    relative to ``ellipse_reference_angle_deg``, so the output is angularly
+    registered. Returns the rectified square BGR image.
+    """
     x, y = disk_result.center_xy
     major, minor = disk_result.ellipse_axes_px
     angle = np.deg2rad(disk_result.ellipse_angle_deg)
@@ -1325,6 +1589,8 @@ def rectify_from_disk(
         u = -u
         v = -v
 
+    # Four correspondences: the +/- major and +/- minor axis endpoints of the
+    # detected ellipse (src) map to the cardinal points of a circle (dst).
     src = np.array([
         [x + a * u[0], y + a * u[1]],
         [x + b * v[0], y + b * v[1]],
@@ -1339,6 +1605,7 @@ def rectify_from_disk(
         [out_size / 2.0, out_size / 2.0 - 0.48 * out_size],
     ], dtype=np.float32)
 
+    # Solve the ellipse->circle homography from the 4 point pairs and apply it.
     H = cv2.getPerspectiveTransform(src, dst)
     rectified = cv2.warpPerspective(
         image_bgr,
@@ -1370,6 +1637,10 @@ def rectify_from_disk(
 
 
 def circular_mask_image(image_bgr: np.ndarray, radius_fraction: float = 0.48) -> np.ndarray:
+    """Zero out everything outside a centred circle of ``radius_fraction * min(h, w)``.
+
+    Keeps only the circular specimen region; pixels outside become black.
+    """
     h, w = image_bgr.shape[:2]
     radius = int(round(radius_fraction * min(h, w)))
     cx, cy = w // 2, h // 2
@@ -1385,6 +1656,7 @@ def _lookup_exact_homography_pose_pitch_roll(
     pitch_deg: float,
     roll_deg: float,
 ) -> Optional[dict[str, Any]]:
+    """Return the homography table row exactly matching (pitch, roll), else ``None``."""
     if calibration is None or not calibration.homography_pose_table:
         return None
     for row in calibration.homography_pose_table:
@@ -1400,6 +1672,11 @@ def _rotate_image_in_plane(
     image_bgr: np.ndarray,
     angle_deg: float,
 ) -> np.ndarray:
+    """Rotate an image about its centre by ``angle_deg`` (cubic, black borders).
+
+    Like :func:`_rotate_image_about_centre` but always applies the warp (no
+    small-angle short-circuit); used for the yaw normalisation step.
+    """
     h, w = image_bgr.shape[:2]
     cx = 0.5 * float(w)
     cy = 0.5 * float(h)
@@ -1421,6 +1698,15 @@ def _apply_homography_to_frame(
     pitch_deg: float,
     roll_deg: float,
 ) -> tuple[np.ndarray, str]:
+    """Warp a frame by the calibrated (pitch, roll) homography, then de-rotate yaw.
+
+    Looks up (or interpolates) the homography for the pose, rescales it if the
+    live frame resolution differs from the calibration resolution, applies the
+    perspective warp, then rotates out the yaw. Returns ``(frame, label)`` where
+    ``label`` reports the outcome (e.g. ``"homography_missing"``,
+    ``"no_calibration"``, or the success tag); on failure the frame is passed
+    through unchanged.
+    """
     if calibration is None:
         return frame_bgr, "no_calibration"
 
@@ -1458,6 +1744,7 @@ def _apply_homography_to_frame(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(0, 0, 0),
     )
+    # The pitch/roll homography leaves yaw un-corrected; rotate it out in-plane.
     yaw_norm = _rotate_image_in_plane(warped, -float(yaw_deg)) if abs(float(yaw_deg)) > 1e-9 else warped
     return yaw_norm, "homography_pitch_roll_plus_yaw_rotation"
 
@@ -1467,6 +1754,7 @@ def _draw_global_crop_overlay(
     crop_radius_px: float,
     source_label: str = "global_crop",
 ) -> np.ndarray:
+    """Return a copy annotated with the global-crop circle and centre for debugging."""
     out = image_bgr.copy()
     h, w = out.shape[:2]
     cv2.drawMarker(out, (w // 2, h // 2), (255, 255, 0), cv2.MARKER_CROSS, 30, 2)
@@ -1483,6 +1771,14 @@ def _apply_global_crop_model(
     crop_model: dict[str, Any],
     out_size: int,
 ) -> tuple[np.ndarray, np.ndarray, DiskDetectionResult]:
+    """Centre and circularly crop an already-rectified frame per the crop model.
+
+    Translates the frame so the model's crop centre lands at the frame centre,
+    then masks to a circle of ``radius_px = radius * radius_scale + margin``.
+    Returns ``(shifted, masked, disk_result)`` where ``disk_result`` describes
+    the resulting centred circle. Raises ``RuntimeError`` if the derived disk is
+    invalid.
+    """
     ref_w = int(round(float(crop_model.get("image_width", crop_model.get("output_width", image_bgr.shape[1])))))
     ref_h = int(round(float(crop_model.get("image_height", crop_model.get("output_height", image_bgr.shape[0])))))
     if ref_w <= 0:
@@ -1506,6 +1802,7 @@ def _apply_global_crop_model(
     margin_px = float(crop_model.get("margin_px", 0.0))
     radius_px = max(1.0, radius_ref * radius_scale + margin_px)
 
+    # Translate so the calibrated crop centre moves to the geometric centre.
     target_cx = 0.5 * ref_w
     target_cy = 0.5 * ref_h
     tx = float(target_cx - cx_ref)
@@ -1521,6 +1818,7 @@ def _apply_global_crop_model(
         borderValue=(0, 0, 0),
     )
 
+    # Keep only the circular specimen region; everything outside becomes black.
     mask = np.zeros((ref_h, ref_w), dtype=np.uint8)
     cv2.circle(mask, (int(round(target_cx)), int(round(target_cy))), max(1, int(round(radius_px))), 255, -1)
     masked = cv2.bitwise_and(shifted, shifted, mask=mask)
@@ -1540,6 +1838,11 @@ def _recenter_disk_to_image_center(
     image_bgr: np.ndarray,
     disk_result: DiskDetectionResult,
 ) -> tuple[np.ndarray, DiskDetectionResult]:
+    """Translate the image so the detected disk centre lands at the image centre.
+
+    Returns the shifted image and a copy of ``disk_result`` with its geometry
+    updated to the new centre (axes/angle/score preserved).
+    """
     h, w = image_bgr.shape[:2]
     cx, cy = map(float, disk_result.center_xy)
     tx = (0.5 * w) - cx
@@ -1581,11 +1884,23 @@ def process_frame_with_pipeline(
     use_boundary_refine: bool = True,
     use_detected_center: bool = True,
 ) -> ProcessResult:
+    """Run the full geometry pipeline on a single raw frame.
+
+    Stages, each gated by its flag: undistort (intrinsics) -> pose homography
+    (pitch/roll + yaw) -> global crop model (centre + circular mask). Returns a
+    :class:`ProcessResult` carrying the raw frame, a debug overlay, and the
+    rectified/masked outputs plus the disk description. If a required stage has
+    no calibration data (missing homography or crop model) or the crop fails, it
+    returns early with ``disk_found=False`` and an explanatory ``error_message``
+    rather than raising.
+    """
     work = raw_frame.copy()
 
+    # Stage 1: remove lens distortion using the calibrated intrinsics.
     if use_intrinsics and calibration is not None:
         work = calibration.undistort(work, crop=False)
 
+    # Stage 2: flatten the tilted sample plane via the calibrated homography.
     if use_homography:
         work, h_label = _apply_homography_to_frame(
             work,
@@ -1606,6 +1921,7 @@ def process_frame_with_pipeline(
                 error_message="No pitch/roll homography calibration match for this pose",
             )
 
+    # Stage 3: centre on and circularly crop the specimen ring via the crop model.
     crop_model = calibration.get_global_crop_model() if calibration is not None else None
     if not crop_model:
         debug_overlay = draw_disk_debug_overlay(work, disk_result=None, source_label="global_crop_missing")
@@ -1666,6 +1982,12 @@ def process_pose_image(
     use_boundary_refine: bool = True,
     use_detected_center: bool = True,
 ) -> ProcessResult:
+    """Capture one frame from ``cap`` and run it through :func:`process_frame_with_pipeline`.
+
+    Convenience wrapper for the online (live-camera) case: it grabs a fresh
+    frame at the current pose and forwards all pipeline options through. Returns
+    the resulting :class:`ProcessResult`.
+    """
     raw_frame = capture_single_frame(cap, flush_count=flush_count)
     return process_frame_with_pipeline(
         raw_frame=raw_frame,
