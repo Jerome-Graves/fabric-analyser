@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Instrument data (large, machine/run specific) - keep out of the repo
+software/calibration/raw/
+software/calibration/debug/
+software/calibration/out/
+software/scans/
+**/scans/
+*.npz
+*.webp
+gui_settings.json
+config.zip
+
+# KiCad noise / caches / backups
+fp-info-cache
+*-backups/
+*.kicad_prl
+*.bak
+*~
+_autosave-*.kicad_*
+\#auto_saved_files\#
+
+# Design-tool lock/temp files
+*.afdesign~lock~
+*.lock
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Editor
+.vscode/
+*.code-workspace

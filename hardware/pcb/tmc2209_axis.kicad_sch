@@ -1,0 +1,570 @@
+(kicad_sch
+	(version 20250114)
+	(generator "eeschema")
+	(generator_version "9.0")
+	(uuid "df79c10b-e427-47a5-b204-6dae4a5b46b4")
+	(paper "A4")
+	(lib_symbols
+		(symbol "user:Adafuit_TMC2209"
+			(exclude_from_sim no)
+			(in_bom yes)
+			(on_board yes)
+			(property "Reference" "U401"
+				(at 0 -13.97 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Value" "~"
+				(at 0 -16.51 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Footprint" ""
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "Datasheet" ""
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "Description" ""
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(symbol "Adafuit_TMC2209_1_1"
+				(rectangle
+					(start -11.43 11.43)
+					(end 11.43 -11.43)
+					(stroke
+						(width 0)
+						(type solid)
+					)
+					(fill
+						(type color)
+						(color 255 255 194 1)
+					)
+				)
+				(text "Adafuit TMC2209\n"
+					(at -3.048 -10.414 0)
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(pin input line
+					(at -13.97 3.81 0)
+					(length 2.54)
+					(name "DIR"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "3"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at -13.97 1.27 0)
+					(length 2.54)
+					(name "STEP"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "4"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at -13.97 -1.27 0)
+					(length 2.54)
+					(name "MS1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "5"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at -13.97 -3.81 0)
+					(length 2.54)
+					(name "MS2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "6"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at -1.27 11.43 270)
+					(length 2.54)
+					(name "GND"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at 1.27 11.43 270)
+					(length 2.54)
+					(name "VDD"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at 13.97 3.81 180)
+					(length 2.54)
+					(name "DIAG"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "7"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at 13.97 1.27 180)
+					(length 2.54)
+					(name "INDEX"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "8"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at 13.97 -1.27 180)
+					(length 2.54)
+					(name "UART"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "9"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin input line
+					(at 13.97 -3.81 180)
+					(length 2.54)
+					(name "EN"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "10"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(embedded_fonts no)
+		)
+	)
+	(wire
+		(pts
+			(xy 123.19 78.74) (xy 123.19 82.55)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "1d8e9cff-5bc8-4f62-af99-1a926a6be034")
+	)
+	(wire
+		(pts
+			(xy 135.89 92.71) (xy 140.97 92.71)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "37a76f7c-a8a4-4006-8c00-75a38220716e")
+	)
+	(wire
+		(pts
+			(xy 102.87 97.79) (xy 107.95 97.79)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "5c4bebed-cd02-4e4e-ae0b-90baf8fffd2d")
+	)
+	(wire
+		(pts
+			(xy 102.87 92.71) (xy 107.95 92.71)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "6fcea46b-c6a0-4387-9320-07f1a426ef7c")
+	)
+	(wire
+		(pts
+			(xy 135.89 95.25) (xy 140.97 95.25)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a3e08649-65d6-4707-ab55-dc874aa15a34")
+	)
+	(wire
+		(pts
+			(xy 102.87 90.17) (xy 107.95 90.17)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a8e9597e-5bf4-48fa-9a9a-9ceb7ed84923")
+	)
+	(wire
+		(pts
+			(xy 102.87 95.25) (xy 107.95 95.25)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "c5ec1991-6d8a-49a6-b9d2-6ad38e502744")
+	)
+	(wire
+		(pts
+			(xy 135.89 90.17) (xy 140.97 90.17)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "d228f980-8656-4ee6-b9b3-ad3599520197")
+	)
+	(wire
+		(pts
+			(xy 135.89 97.79) (xy 140.97 97.79)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "dc0d0892-a2bc-4f4a-8aa0-2f0c2b5b7ff2")
+	)
+	(wire
+		(pts
+			(xy 120.65 78.74) (xy 120.65 82.55)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "fbbfa6c4-083f-4bda-b26d-3c50e4f0ee2b")
+	)
+	(hierarchical_label "STEP"
+		(shape input)
+		(at 102.87 92.71 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "060b86a4-b2dc-4c5d-90f1-5bcc3be0edf1")
+	)
+	(hierarchical_label "UART"
+		(shape bidirectional)
+		(at 140.97 95.25 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "2e8d63fe-8d06-4f2a-b181-b686cc56c18b")
+	)
+	(hierarchical_label "GND"
+		(shape input)
+		(at 123.19 78.74 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "683b1b98-f1a3-4233-90f4-852022bbc738")
+	)
+	(hierarchical_label "MS2"
+		(shape input)
+		(at 102.87 97.79 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "69541760-179f-4d4b-847b-cf2d478517a1")
+	)
+	(hierarchical_label "VDD"
+		(shape input)
+		(at 120.65 78.74 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "84b07800-9e2a-4db2-962c-b4c87c9775a2")
+	)
+	(hierarchical_label "DIAG"
+		(shape output)
+		(at 140.97 90.17 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "957da898-e83f-4985-8946-b38ebb63c21f")
+	)
+	(hierarchical_label "DIR"
+		(shape input)
+		(at 102.87 90.17 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "ab23fd25-785f-48d3-ae6f-b22e3527e7ef")
+	)
+	(hierarchical_label "INDEX"
+		(shape output)
+		(at 140.97 92.71 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "c4ce7a75-84af-48f1-b9f1-ecc774f35a0e")
+	)
+	(hierarchical_label "MS1"
+		(shape input)
+		(at 102.87 95.25 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "c9834e65-744a-4804-b324-73b398730e7f")
+	)
+	(hierarchical_label "EN"
+		(shape input)
+		(at 140.97 97.79 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "e3e0380e-1321-4afe-b17c-f3a5539fba5e")
+	)
+	(symbol
+		(lib_id "user:Adafuit_TMC2209")
+		(at 121.92 93.98 0)
+		(unit 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "3a2554ea-a91c-43a8-b188-849b039b62b7")
+		(property "Reference" "U201"
+			(at 121.92 107.95 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "~"
+			(at 121.92 110.49 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" "user:Adafuit_TCM2209"
+			(at 121.92 93.98 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(property "Datasheet" ""
+			(at 121.92 93.98 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(property "Description" ""
+			(at 121.92 93.98 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(pin "3"
+			(uuid "1ba810a1-c8ca-4c5e-a729-6c4d7c499617")
+		)
+		(pin "4"
+			(uuid "013cfc5a-0763-47f5-bc4d-2600c0e347e0")
+		)
+		(pin "2"
+			(uuid "b1eb697a-f660-44e0-9301-030a1070ced7")
+		)
+		(pin "1"
+			(uuid "f8b82bb0-6c1f-4f57-9df9-108589fb1c97")
+		)
+		(pin "7"
+			(uuid "e020913c-ba51-48c7-be67-d5d8043707c2")
+		)
+		(pin "5"
+			(uuid "49f831d6-e0ba-4852-8fe2-db3406f1bde3")
+		)
+		(pin "8"
+			(uuid "81fd6995-2479-40c7-8cf1-c68632a80422")
+		)
+		(pin "9"
+			(uuid "df8d744c-9175-45c4-b5dc-6a7fc18841b8")
+		)
+		(pin "6"
+			(uuid "b6239c6c-09d1-4803-b0d8-fff52863ee44")
+		)
+		(pin "10"
+			(uuid "c13b84f1-1bc1-4ae4-a8de-2f735bb122d5")
+		)
+		(instances
+			(project "Fabric Analyser PCB"
+				(path "/82ed675a-31ba-4bca-ab6b-7b3760bffa9e/20fea531-7576-40b7-9f6b-aa7474c11d72"
+					(reference "U601")
+					(unit 1)
+				)
+				(path "/82ed675a-31ba-4bca-ab6b-7b3760bffa9e/641f464e-f0b9-486b-acb1-56c42f058c22"
+					(reference "U401")
+					(unit 1)
+				)
+				(path "/82ed675a-31ba-4bca-ab6b-7b3760bffa9e/841063de-bd50-47f3-a02b-172c480a3dcf"
+					(reference "U201")
+					(unit 1)
+				)
+			)
+		)
+	)
+)
