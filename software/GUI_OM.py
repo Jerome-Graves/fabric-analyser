@@ -1,6 +1,27 @@
 """
 GUI_OM.py — Fabric Analyser optical scan control interface.
 
+A Tkinter desktop GUI for interactive optical-microscopy (OM) scan
+acquisition. It shows a live camera preview, lets the operator enter the
+sample ID / depth and the yaw/pitch/roll pose-range steps, and runs the
+scan on a background worker thread via ``src.ScanPipeline.run_scan`` while a
+progress bar and console mirror the pipeline's stdout.
+
+Camera / lightbox field values are persisted to ``gui_settings.json`` (next
+to this file) via the SAVE and LOAD buttons.
+
+Launch:
+    python GUI_OM.py
+(run from the ``software`` directory so ``src`` and ``config`` resolve).
+
+Dependencies:
+    - Tkinter (stdlib) for the UI
+    - OpenCV (``cv2``) for camera capture / image I/O
+    - Pillow (``PIL``) for rendering frames in the Tk label (optional; the
+      preview is disabled if missing)
+    - ``src.ScanPipeline`` for the actual scan, ``src.IceGimbal`` for the
+      motorised gimbal / lightbox (optional; light control disabled if missing)
+
 Saves images to:
   {DATA_FOLDER}/{sampleID}-ID/OM/{depth}/
         raw/         processed/         debug/
@@ -92,10 +113,12 @@ def _angle_list(step: int, max_angle: int) -> tuple:
 
 
 def _yaw_list(step: int) -> tuple:
+    """Yaw angles from 0 up to (but not including) 360 in ``step`` increments."""
     return tuple(range(0, 360, step))
 
 
 def _fmt_eta(seconds: float) -> str:
+    """Format a duration in seconds as an ``HH:MM:SS`` string."""
     h = int(seconds // 3600)
     m = int((seconds % 3600) // 60)
     s = int(seconds % 60)
@@ -106,6 +129,13 @@ def _fmt_eta(seconds: float) -> str:
 # Redirect stdout into a queue so the GUI console picks it up
 # ------------------------------------------------------------------
 class _QueueWriter:
+    """File-like stdout replacement that tees output to a queue line-by-line.
+
+    Writes still go to the original stream; complete lines are also pushed to
+    ``q`` so the GUI's main-thread poll loop can render them in the console
+    panel (safe cross-thread hand-off — worker threads never touch Tk directly).
+    """
+
     def __init__(self, q: queue.Queue, original):
         self._q        = q
         self._original = original
@@ -133,8 +163,16 @@ class _QueueWriter:
 # Main GUI class
 # ------------------------------------------------------------------
 class FabricScanGUI:
-    POLL_MS       = 150
-    MAX_LOG_LINES = 1000
+    """Main application window: scan controls, camera preview, console, progress.
+
+    Owns the Tk widgets, the camera-preview thread, the scan worker thread, and
+    the shared camera/light settings. All Tk widget updates happen on the main
+    thread (via ``_poll``); worker threads communicate only through the log
+    queue, the ``ScanProgress`` object, and ``stop_event``.
+    """
+
+    POLL_MS       = 150   # main-loop poll interval (ms) for log/preview/progress
+    MAX_LOG_LINES = 1000  # console ring-buffer cap; oldest lines trimmed above this
 
     def __init__(self, root):
         self.root = root
@@ -190,6 +228,7 @@ class FabricScanGUI:
     # Tkinter exception handler — prevents stderr crashes on Windows
     # ==================================================================
     def _tk_exception_handler(self, exc, val, tb):
+        """Show uncaught Tk-callback exceptions in a messagebox (never via stderr)."""
         msg = "".join(traceback.format_exception(exc, val, tb))
         print(f"ERROR: {val}")          # goes to console panel via _QueueWriter
         tkinter.messagebox.showerror("Unexpected error", msg[:1000])
@@ -198,6 +237,7 @@ class FabricScanGUI:
     # UI builder
     # ==================================================================
     def _build_ui(self):
+        """Construct and lay out every Tk widget (called once from __init__)."""
         style = ttk.Style()
         style.theme_use("clam")
         style.configure("Scan.Horizontal.TProgressbar",
@@ -393,6 +433,7 @@ class FabricScanGUI:
     # ==================================================================
     @staticmethod
     def _get_float_field(entry: tk.Entry, default: float) -> float:
+        """Parse an Entry as a float, falling back to ``default`` if invalid/empty."""
         try:
             return float(entry.get())
         except (ValueError, tk.TclError):
@@ -482,6 +523,9 @@ class FabricScanGUI:
     # Console write — called on the main thread via _poll
     # ==================================================================
     def log(self, line: str):
+        """Append one line to the console panel (and log file), colour-tagged
+        by content, trimming the ring buffer and mirroring errors to the error
+        panel. Must be called on the main thread."""
         upper = line.upper()
         if   "ERROR" in upper:                         tag = "error"
         elif "[WARN]" in upper or "WARNING" in upper:  tag = "warn"
@@ -518,6 +562,8 @@ class FabricScanGUI:
     # Live path / position-count previews
     # ==================================================================
     def _update_previews(self):
+        """Refresh the output-path label and the total-position-count label from
+        the current field values (bound to ``<KeyRelease>`` on the entries)."""
         sid = self._sample_entry.get().strip()
         dep = self._depth_entry.get().strip()
         if sid and dep:
@@ -543,6 +589,8 @@ class FabricScanGUI:
     # Camera preview
     # ==================================================================
     def _start_preview(self):
+        """Start the live camera preview thread (reads camera index/backend from
+        config/scan_config.json). No-op if already running or Pillow is missing."""
         if self._preview_running:
             return
         if not _PIL_OK:
@@ -570,11 +618,15 @@ class FabricScanGUI:
         self._preview_thread.start()
 
     def _stop_preview(self):
+        """Signal the preview thread to stop and clear the shared frame slot."""
         self._preview_running = False
         self._cam_lbl.config(image="", text="Camera paused")
         self._latest_frame[0] = None
 
     def _preview_loop(self, camera_index: int, camera_backend: int):
+        """Background thread: grab frames (~10 fps) into ``self._latest_frame[0]``,
+        re-applying focus/exposure/gain whenever the settings dict changes. The
+        main-thread poll loop is responsible for rendering the frame."""
         cap = cv2.VideoCapture(camera_index, camera_backend)
         if not cap.isOpened():
             self._preview_running = False
@@ -614,6 +666,8 @@ class FabricScanGUI:
             self._latest_frame[0] = None
 
     def _show_frame(self, frame):
+        """Render a BGR OpenCV frame into the camera label, scaled to fit while
+        keeping aspect ratio. Must run on the main thread (touches Tk)."""
         pw = self._cam_lbl.winfo_width()
         ph = self._cam_lbl.winfo_height()
         if pw < 10 or ph < 10:
@@ -630,6 +684,8 @@ class FabricScanGUI:
     # Load settings from a previous scan_settings.json
     # ==================================================================
     def _load_settings(self):
+        """LOAD button: pick a previous scan_settings.json and repopulate the
+        sample/depth, yaw/pitch/roll step, and camera/light fields from it."""
         path = filedialog.askopenfilename(
             title="Load scan settings",
             filetypes=[("Settings files", "scan_settings.json"),
@@ -687,6 +743,9 @@ class FabricScanGUI:
     # Scan control
     # ==================================================================
     def _start(self):
+        """START button: validate the sample/depth/step fields, then launch the
+        scan via ``_start_impl``. On any failure, report it and clean up the log
+        file so a later start is not left with a stale open handle."""
         sid = self._sample_entry.get().strip()
         dep = self._depth_entry.get().strip()
         if not sid:
@@ -774,11 +833,17 @@ class FabricScanGUI:
         self._scan_thread.start()
 
     def _stop(self):
+        """STOP button: set the shared stop_event so the scan worker exits its
+        capture loop at the next check point."""
         stop_event.set()
         print("Stop requested by user.")
 
     def _scan_worker(self, sid: str, dep: str,
                      yaw_step: int, pitch_step: int, roll_step: int):
+        """Scan worker thread: load config, build the angle lists, write
+        scan_settings.json, assemble a ScanConfig, and call ``run_scan``. All
+        progress/output flows back to the GUI via stdout and ``self._progress``;
+        never touches Tk widgets directly."""
         output_root = f"{DATA_FOLDER}{sid}-ID/OM/{dep}"
         Path(output_root).mkdir(parents=True, exist_ok=True)
         print("=== Scan starting ===")
@@ -896,6 +961,10 @@ class FabricScanGUI:
     # Poll loop — drains log queue, refreshes status banner + progress
     # ==================================================================
     def _poll(self):
+        """Main-thread heartbeat (re-armed every POLL_MS): drain the log queue,
+        update the camera image (saved scan frame while scanning, else live
+        preview), refresh the progress bar / status banner, and detect scan
+        completion (close the log file, restart preview + lightbox)."""
         try:
             while True:
                 self.log(self._log_queue.get_nowait())
@@ -946,6 +1015,8 @@ class FabricScanGUI:
         self.root.after(self.POLL_MS, self._poll)
 
     def _refresh_progress(self):
+        """Update the progress bar and ETA/count label from the ScanProgress
+        object, according to its current phase (capture / process / done)."""
         p = self._progress
         if p is None:
             return
@@ -989,6 +1060,7 @@ class FabricScanGUI:
                 f"{p.captured} captured  {p.skipped} skipped  ({total_cap}/{p.total})")
 
     def _refresh_status(self):
+        """Update the status banner colour/text from error count and run state."""
         n_err   = len(self._errors)
         running = self._scan_thread is not None and self._scan_thread.is_alive()
 
@@ -1002,6 +1074,7 @@ class FabricScanGUI:
             self._set_status("IDLE", GREY, "white")
 
     def _set_status(self, text, bg, fg):
+        """Set the status banner text and its background/foreground colours."""
         self._status_var.set(text)
         self._status_lbl.config(bg=bg, fg=fg)
 

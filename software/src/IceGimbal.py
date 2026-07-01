@@ -1,3 +1,28 @@
+"""Serial client for the ICEGIMBAL motion firmware.
+
+This is the single boundary between the Python stack and the instrument
+hardware. It wraps the firmware's line-based ASCII protocol (documented at the
+top of ``firmware/Fabric_Analyser_2_Firmware.ino``) in typed methods and
+dataclasses, so the rest of the software never touches the serial port or
+parses raw replies.
+
+Protocol in brief: one command per line; the device answers ``OK ...`` on
+success or ``ERR <reason>`` on failure. Every reply this client parses has a
+matching regular expression in the ``IceGimbal`` class; those patterns mirror
+the firmware's print statements exactly, so if you change one you must change
+the other.
+
+Typical use::
+
+    with IceGimbal(auto_connect=True) as g:
+        g.handshake()
+        g.set_light(15)
+        g.move(pitch_deg=0, roll_deg=0, yaw_deg=45)
+
+To target different motion hardware, reimplement this class against the same
+method signatures; nothing else in the stack needs to change.
+"""
+
 from __future__ import annotations
 
 import re
@@ -7,6 +32,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import serial
 from serial.tools import list_ports
+
+
+# --- Reply containers --------------------------------------------------------
+# Each dataclass mirrors one firmware reply. ``raw`` keeps the original line for
+# logging/debugging. Angles are degrees; "abs" fields are raw encoder readings,
+# the plain pitch/roll/yaw fields are relative to the calibrated zero.
 
 
 @dataclass
@@ -94,6 +125,21 @@ class IceGimbalProtocolError(IceGimbalError):
 
 
 class IceGimbal:
+    """Typed client for the ICEGIMBAL gimbal controller over USB serial.
+
+    Method groups:
+      * connection: ``connect``, ``connect_auto``, ``close``, ``list_ports``
+      * handshake/query: ``hello``, ``ping``, ``get_id``, ``get_status``,
+        ``get_status_raw``, ``get_motion_config``, ``get_filesystem_info``
+      * motion: ``move``, ``home``, ``zero_yaw``, ``set_light``, ``trace_axis_move``
+      * calibration: ``set_calibration_value``, ``set_step_period_us``,
+        ``set_creep_period_us``, ``set_approach_window_deg``, ``save``, ``get_settings``
+
+    The class regexes below parse each firmware reply; they are the Python side
+    of the protocol contract and must stay in step with the firmware.
+    """
+
+    # Compiled patterns for each firmware reply (see module docstring).
     STATUS_RE = re.compile(r"^OK STATUS P\s+([-+]?\d*\.?\d+)\s+R\s+([-+]?\d*\.?\d+)\s+Y\s+([-+]?\d*\.?\d+)\s+L\s+([-+]?\d*\.?\d+)\s*$")
     MOVE_RE = re.compile(r"^OK M P\s+([-+]?\d*\.?\d+)\s+R\s+([-+]?\d*\.?\d+)\s+Y\s+([-+]?\d*\.?\d+)\s*$")
     AXIS_RE = re.compile(r"^OK\s+([PRY])\s+([-+]?\d*\.?\d+)\s*$")
@@ -142,6 +188,7 @@ class IceGimbal:
 
     @staticmethod
     def _score_port(description: str) -> int:
+        """Heuristic rank for auto-detect: prefer USB-serial adapters, avoid Bluetooth."""
         d = (description or "").lower()
         score = 0
         if "usb serial" in d:
@@ -199,6 +246,11 @@ class IceGimbal:
         ser.reset_output_buffer()
 
     def _send(self, command: str, response_timeout: Optional[float] = None) -> str:
+        """Write one command line and return the single reply line.
+
+        Raises ``IceGimbalProtocolError`` on no response or an ``ERR`` reply.
+        Use ``response_timeout`` for commands that block (e.g. moves).
+        """
         ser = self._require_connection()
         old_timeout = ser.timeout
         try:
@@ -216,6 +268,8 @@ class IceGimbal:
             ser.timeout = old_timeout
 
     def connect_auto(self) -> None:
+        """Try each serial port (best candidates first) and keep the one that
+        answers HELLO as an ICEGIMBAL device. Raises if none match."""
         ports = list(list_ports.comports())
         if not ports:
             raise IceGimbalConnectionError("No serial ports detected.")
@@ -388,6 +442,13 @@ class IceGimbal:
         return self._send(f"APW {axis} {float(deg):.3f}")
 
     def trace_axis_move(self, axis: str, target_deg: float, timeout: Optional[float] = None) -> TraceResult:
+        """Move one tilt axis (P or R) while collecting the firmware's streamed
+        TRACE samples (time, measured angle, error, step period).
+
+        Unlike ``move``, this reads many lines between the TRACE_BEGIN and
+        TRACE_END markers, so it does its own serial loop instead of ``_send``.
+        Used by ``calibrate_machine.py`` to tune the motion profile.
+        """
         axis = str(axis).strip().upper()
         if axis not in {"P", "R"}:
             raise ValueError("axis must be P or R")
@@ -453,6 +514,11 @@ class IceGimbal:
             ser.timeout = old_timeout
 
     def get_settings(self) -> Dict[str, Any]:
+        """Collect all persisted calibration/motion values into one dict.
+
+        Encoder zeros are recovered as (absolute reading - relative angle), the
+        inverse of how the firmware applies them.
+        """
         s = self.get_status_raw()
         motion = self.get_motion_config()
         return {

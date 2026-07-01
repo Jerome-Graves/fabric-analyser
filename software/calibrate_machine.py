@@ -1,3 +1,39 @@
+"""Stage-4 "machine" calibration and motion tuning for a 3-axis gimbal instrument.
+
+This is the CLI entry point for machine-first calibration of the gimbal. It tunes
+the stepper motion profile (fast/creep step periods and approach window) from
+streamed TRACE telemetry, then finds the pitch/roll mechanical zeros and the yaw
+steps-per-revolution scale using pure 2-D checkerboard geometry (no camera
+intrinsics / no solvePnP). Mechanical zeros are located by sweeping an axis and
+maximising a 2-D checkerboard-symmetry metric (opposite-side square spacings match
+when the board is level); yaw scale is fit from the checkerboard's image-plane
+rotation versus commanded yaw.
+
+Modes (selected with ``--mode``):
+    tune_motion         Tune pitch/roll stepper motion only (no camera).
+    calibrate_geometry  Reuse motion tuning from a prior summary, then run the
+                        camera-based pitch/roll zero and yaw scale calibration.
+    full                Tune motion, then run the full geometry calibration
+                        (default).
+    verify              No changes: read back current firmware settings and
+                        motion config into the summary.
+    tune_only           Tune motion and run the geometry sweep, but do NOT apply
+                        the discovered pitch/roll zeros (yaw is still applied).
+
+Inputs:
+    - JSON config (``--config``, default ``config/calibration_config.json``),
+      whose ``machine_calibration`` / ``intrinsics`` sections supply board
+      geometry, scan angles, yaw targets, camera config, and tuning candidates.
+    - Live device over serial via ``src/IceGimbal.py``; board detection helpers
+      from ``src/CalibrationTools.py`` and ``src/ImageTools.py``.
+
+Outputs:
+    - Calibration values and motion settings written to the firmware (saved on
+      exit for non-verify modes).
+    - Summary JSON at ``calibration/out/machine_calibration_summary.json``.
+    - Annotated per-step debug images under the configured debug directory.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -18,6 +54,7 @@ from src.ImageTools import CameraConfig, FrozenCameraSettings, capture_single_fr
 
 
 def load_existing_summary(path: Path) -> dict:
+    """Load a previously written summary JSON, returning {} if missing or unreadable."""
     if not path.exists():
         return {}
     try:
@@ -27,6 +64,12 @@ def load_existing_summary(path: Path) -> dict:
 
 
 def apply_motion_from_summary(g: IceGimbal, summary: dict) -> bool:
+    """Push previously tuned pitch/roll motion parameters from a summary onto the device.
+
+    Reads the ``motion_tuning`` section of ``summary`` and applies the selected
+    fast/creep step periods and approach windows for whichever axes are present.
+    Returns True if any axis was applied, False on missing data or error.
+    """
     motion = summary.get("motion_tuning", {}) if isinstance(summary, dict) else {}
     pitch = motion.get("pitch", {}) if isinstance(motion, dict) else {}
     roll = motion.get("roll", {}) if isinstance(motion, dict) else {}
@@ -45,6 +88,13 @@ def apply_motion_from_summary(g: IceGimbal, summary: dict) -> bool:
 
 
 def run_geometry_calibration(g: IceGimbal, cap, *, board_cols: int, board_rows: int, square_size_mm: float, settle_seconds: float, flush_count: int, pitch_scan: list[float], roll_scan: list[float], yaw_targets: list[float], yaw_min_valid: int, debug_dir: Path, board_size_candidates, roi_frac: float, camera_matrix, dist_coeffs, post_move_capture_delay: float, yaw_nominal_steps_per_rev: float, yaw_min_bootstrap_steps_per_rev: float, apply_zero: bool = True, apply_yaw: bool = True) -> dict:
+    """Run the full camera-based geometry calibration: pitch zero, roll zero, yaw scale.
+
+    Sweeps pitch then roll to find mechanical zeros (optionally writing PZERO/RZERO
+    to the firmware when ``apply_zero``), then fits yaw steps-per-revolution and
+    direction sign (optionally writing YSPR/YDIR when ``apply_yaw`` and the fit
+    succeeds). Returns a dict with keys ``pitch_zero``, ``roll_zero`` and ``yaw``.
+    """
     pitch_zero = refine_axis_zero(g, cap, "P", pitch_scan, board_cols, board_rows, square_size_mm, settle_seconds, flush_count, debug_dir, board_size_candidates, roi_frac, camera_matrix, dist_coeffs, post_move_capture_delay=post_move_capture_delay)
     if apply_zero:
         g.set_calibration_value("PZERO", pitch_zero["zero_abs_deg"])
@@ -61,6 +111,7 @@ def run_geometry_calibration(g: IceGimbal, cap, *, board_cols: int, board_rows: 
 
 
 def _backend_from_config(value):
+    """Map a config backend value (int, or name like "CAP_DSHOW"/"MSMF") to an OpenCV backend id, or None."""
     if value is None:
         return None
     if isinstance(value, int):
@@ -79,6 +130,7 @@ def _backend_from_config(value):
 
 
 def build_cam_cfg(section: dict) -> CameraConfig:
+    """Build a CameraConfig from a config section, applying defaults for absent keys."""
     return CameraConfig(
         camera_index=int(section.get("camera_index", 1)),
         backend=_backend_from_config(section.get("camera_backend", None)),
@@ -96,16 +148,23 @@ def build_cam_cfg(section: dict) -> CameraConfig:
 
 
 def ensure_dir(path: Path) -> Path:
+    """Create the directory (and parents) if needed and return it."""
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def unique_sorted(values, reverse: bool = False):
+    """Return the unique float values sorted ascending (or descending if reverse)."""
     return sorted({float(v) for v in values}, reverse=reverse)
 
 
 @dataclass
 class BoardObs:
+    """One checkerboard observation from a captured frame.
+
+    ``rz_deg``/``rx_deg``/``ry_deg`` hold the machine-first 2-D geometry metrics
+    (see ``observe_board``): image-plane rotation, roll asymmetry, pitch asymmetry.
+    """
     found: bool
     sharpness: float
     rz_deg: float
@@ -120,6 +179,7 @@ class BoardObs:
 
 @dataclass
 class TraceMetrics:
+    """Summary metrics extracted from a single axis-move TRACE telemetry stream."""
     duration_ms: float
     overshoot_deg: float
     settle_ms: float
@@ -130,6 +190,7 @@ class TraceMetrics:
 
 
 def build_object_points(cols: int, rows: int, square_size_mm: float) -> np.ndarray:
+    """Build the planar (Z=0) object-point grid of the checkerboard in millimetres."""
     objp = np.zeros((rows * cols, 3), np.float32)
     grid = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2)
     objp[:, :2] = grid * square_size_mm
@@ -137,6 +198,7 @@ def build_object_points(cols: int, rows: int, square_size_mm: float) -> np.ndarr
 
 
 def _rmat_to_euler_xyz_deg(R: np.ndarray) -> tuple[float, float, float]:
+    """Decompose a 3x3 rotation matrix into XYZ Euler angles (degrees), handling the gimbal-lock singularity."""
     sy = math.sqrt(R[0, 0] * R[0, 0] + R[1, 0] * R[1, 0])
     singular = sy < 1e-6
     if not singular:
@@ -151,6 +213,11 @@ def _rmat_to_euler_xyz_deg(R: np.ndarray) -> tuple[float, float, float]:
 
 
 def resolve_existing_path(path: Optional[str], base_dir: Optional[Path] = None) -> Optional[Path]:
+    """Resolve ``path`` to an existing file, trying it relative to ``base_dir`` then cwd.
+
+    Returns the first candidate that exists, or the first candidate otherwise, or
+    None when no path is given.
+    """
     if not path:
         return None
     raw = Path(path)
@@ -169,6 +236,13 @@ def resolve_existing_path(path: Optional[str], base_dir: Optional[Path] = None) 
 
 
 def load_intrinsics_from_npz(path: Optional[str], base_dir: Optional[Path] = None) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[str], Optional[str]]:
+    """Load camera intrinsics from an .npz file, tolerant of key-name variations.
+
+    Tries several common key names for the camera matrix and distortion
+    coefficients. Returns ``(camera_matrix, dist_coeffs, resolved_path, error)``
+    where ``error`` is None on success and a human-readable string otherwise.
+    (Not used in machine-first geometry mode, which runs without intrinsics.)
+    """
     resolved = resolve_existing_path(path, base_dir=base_dir)
     if resolved is None:
         return None, None, None, "no path provided"
@@ -204,6 +278,12 @@ def load_intrinsics_from_npz(path: Optional[str], base_dir: Optional[Path] = Non
 
 
 def build_board_size_candidates(section: dict, intr: dict, board_cols: int, board_rows: int) -> list[tuple[int, int]]:
+    """Build the deduplicated list of (cols, rows) inner-corner sizes to try when detecting the board.
+
+    Uses ``board_size_candidates`` from the config section if present, otherwise
+    falls back to the single (board_cols, board_rows). Sizes with a dimension <= 1
+    are dropped.
+    """
     sizes: list[tuple[int, int]] = []
     extra = section.get("board_size_candidates")
     if isinstance(extra, list):
@@ -222,6 +302,10 @@ def build_board_size_candidates(section: dict, intr: dict, board_cols: int, boar
 
 
 def _extract_center_roi(gray: np.ndarray, frac: float) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Crop a centred region covering fraction ``frac`` (clamped to 0.2..1.0) of the image.
+
+    Returns the crop and its rectangle ``(x0, y0, w, h)`` in the original frame.
+    """
     h, w = gray.shape[:2]
     frac = max(0.2, min(float(frac), 1.0))
     rw = int(round(w * frac))
@@ -232,6 +316,7 @@ def _extract_center_roi(gray: np.ndarray, frac: float) -> tuple[np.ndarray, tupl
 
 
 def _prepare_gray_variants(gray: np.ndarray) -> list[tuple[str, np.ndarray]]:
+    """Produce named grayscale variants (raw, CLAHE-equalised, CLAHE+blur) to widen detection chances."""
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     blur = cv2.GaussianBlur(clahe, (3, 3), 0)
     return [
@@ -242,6 +327,11 @@ def _prepare_gray_variants(gray: np.ndarray) -> list[tuple[str, np.ndarray]]:
 
 
 def _detect_board_multi(gray: np.ndarray, board_sizes: list[tuple[int, int]], roi_frac: float) -> tuple[bool, Optional[np.ndarray], str, Optional[tuple[int, int]], Optional[tuple[int, int, int, int]]]:
+    """Search for a checkerboard across center/full ROIs, gray variants and candidate sizes.
+
+    On the first hit, corner coordinates are offset back into full-frame space.
+    Returns ``(found, corners, detector_name, board_size_used, roi_rect)``.
+    """
     rois = [(gray, (0, 0, gray.shape[1], gray.shape[0]), "full")]
     if roi_frac < 0.999:
         roi_img, roi_rect = _extract_center_roi(gray, roi_frac)
@@ -262,6 +352,7 @@ def _detect_board_multi(gray: np.ndarray, board_sizes: list[tuple[int, int]], ro
 
 
 def _segment_angles_deg(vectors: np.ndarray) -> float:
+    """Return the circular-mean orientation (degrees) of a set of 2-D vectors."""
     if vectors.size == 0:
         return 0.0
     ang = np.arctan2(vectors[..., 1], vectors[..., 0])
@@ -271,12 +362,23 @@ def _segment_angles_deg(vectors: np.ndarray) -> float:
 
 
 def _spacing_ratio_metric(a: float, b: float) -> float:
+    """Signed, zero-symmetric measure of the imbalance between two spacings a and b.
+
+    Returns 0 when a == b and grows with the log-ratio; used so opposite-side
+    square spacings drive the pitch/roll zero to where the board looks level.
+    """
     a = max(float(a), 1e-6)
     b = max(float(b), 1e-6)
     return float(np.degrees(np.arctan(np.log(b / a))))
 
 
 def _checkerboard_2d_metrics(corners: np.ndarray, board_size: tuple[int, int]) -> tuple[float, float, float]:
+    """Compute the machine-first 2-D symmetry metrics from detected corners.
+
+    Measures mean square spacing along the top/bottom rows and left/right columns,
+    then returns ``(roll_metric, pitch_metric, yaw_metric)``: opposite-side spacing
+    imbalance for roll and pitch, and the image-plane checkerboard rotation for yaw.
+    """
     cols, rows = board_size
     grid = corners.reshape(rows, cols, 2).astype(np.float32)
 
@@ -305,6 +407,7 @@ def _checkerboard_2d_metrics(corners: np.ndarray, board_size: tuple[int, int]) -
 
 
 def unwrap_angle_deg(a: float) -> float:
+    """Wrap an angle in degrees into the (-180, 180] range."""
     while a > 180.0:
         a -= 360.0
     while a < -180.0:
@@ -313,6 +416,7 @@ def unwrap_angle_deg(a: float) -> float:
 
 
 def get_board_angle_2d(corners: np.ndarray, board_cols: int) -> float:
+    """Return the image-plane angle (degrees) of the board's first row (corner 0 to corner cols-1)."""
     pts = corners.reshape(-1, 2)
     p0 = pts[0]
     p1 = pts[board_cols - 1]
@@ -322,6 +426,7 @@ def get_board_angle_2d(corners: np.ndarray, board_cols: int) -> float:
 
 
 def choose_wrapped_angle_near_target(raw_deg: float, target_deg: float) -> float:
+    """Resolve the 180-degree checkerboard ambiguity by picking the raw+180*k value closest to target."""
     candidates = [raw_deg + 180.0 * k for k in range(-2, 3)]
     return float(min(candidates, key=lambda v: abs(v - target_deg)))
 
@@ -336,6 +441,13 @@ def observe_board(
     camera_matrix: Optional[np.ndarray] = None,
     dist_coeffs: Optional[np.ndarray] = None,
 ) -> BoardObs:
+    """Detect the checkerboard in a frame and package a BoardObs of its 2-D geometry.
+
+    Measures Laplacian-variance sharpness, then runs multi-ROI/multi-size detection.
+    The intrinsics args are accepted for signature compatibility but unused here:
+    this stage uses pure 2-D geometry (no solvePnP). Returns a BoardObs with
+    ``found=False`` when no board is detected.
+    """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     board_sizes = board_size_candidates or [(board_cols, board_rows)]
@@ -353,6 +465,7 @@ def observe_board(
 
 
 def capture_obs(cap, board_cols, board_rows, square_size_mm, board_size_candidates=None, roi_frac=0.72, camera_matrix=None, dist_coeffs=None, flush_count=5) -> BoardObs:
+    """Grab a single (flushed) frame from the camera and return its BoardObs via observe_board."""
     frame = capture_single_frame(cap, flush_count=flush_count)
     return observe_board(
         frame,
@@ -367,6 +480,7 @@ def capture_obs(cap, board_cols, board_rows, square_size_mm, board_size_candidat
 
 
 def save_board_debug(obs: BoardObs, out_path: Path, board_cols: int, board_rows: int, title: str) -> None:
+    """Write an annotated debug image (ROI box, detected corners, status text) for an observation."""
     if obs.frame is None:
         return
     overlay = obs.frame.copy()
@@ -389,6 +503,11 @@ def save_board_debug(obs: BoardObs, out_path: Path, board_cols: int, board_rows:
 
 
 def analyse_trace(trace: TraceResult, tol_deg: float) -> TraceMetrics:
+    """Derive step-response metrics (overshoot, settle time, ringing, errors) from a move trace.
+
+    Settle time is the first sample after which the error stays within ``tol_deg``;
+    ringing is the peak-to-peak of the settled tail. Raises if the trace is empty.
+    """
     if not trace.samples:
         raise RuntimeError(f"Trace {trace.axis} -> {trace.target_deg} returned no samples")
 
@@ -435,6 +554,7 @@ def analyse_trace(trace: TraceResult, tol_deg: float) -> TraceMetrics:
 
 
 def trace_metrics_to_dict(m: TraceMetrics) -> dict:
+    """Serialise a TraceMetrics dataclass into a plain dict for the summary JSON."""
     return {
         "duration_ms": m.duration_ms,
         "overshoot_deg": m.overshoot_deg,
@@ -447,6 +567,12 @@ def trace_metrics_to_dict(m: TraceMetrics) -> dict:
 
 
 def evaluate_motion_candidate(g: IceGimbal, axis: str, fast_period_us: float, creep_period_us: float, approach_window_deg: float, move_amp_deg: float, repeats: int, tol_deg: float) -> dict:
+    """Apply one motion parameter set, run repeated out-and-back traced moves, and score it.
+
+    The scalar ``score`` combines mean duration with weighted penalties on
+    overshoot, ringing, final error, and the period values (lower is better).
+    Returns a dict of the parameters, mean metrics, score, and raw trace samples.
+    """
     axis = axis.upper()
     g.set_step_period_us(axis, fast_period_us)
     g.set_creep_period_us(axis, creep_period_us)
@@ -491,6 +617,13 @@ def evaluate_motion_candidate(g: IceGimbal, axis: str, fast_period_us: float, cr
 
 
 def tune_axis_motion(g: IceGimbal, axis: str, section: dict) -> dict:
+    """Greedily tune one axis's motion profile: fast period, then creep period, then approach window.
+
+    Each parameter is swept over its candidate list (from ``section``) while
+    holding the others at the best-so-far value, picking the lowest-scoring
+    candidate. The winning combination is applied to the device and returned
+    along with the per-pass evaluations.
+    """
     axis = axis.upper()
     motion_cfg = g.get_motion_config()
     current_fast = motion_cfg.pitch_fast_period_us if axis == "P" else motion_cfg.roll_fast_period_us
@@ -534,6 +667,14 @@ def tune_axis_motion(g: IceGimbal, axis: str, section: dict) -> dict:
 
 
 def refine_axis_zero(g: IceGimbal, cap, axis: str, scan_values: list[float], board_cols: int, board_rows: int, square_size_mm: float, settle_seconds: float, flush_count: int, debug_dir: Path, board_size_candidates, roi_frac, camera_matrix, dist_coeffs, post_move_capture_delay: float = 0.30) -> dict:
+    """Find the mechanical zero of one axis by sweeping it and minimising board tilt.
+
+    At each commanded angle the board is observed; the score rewards low combined
+    pitch/roll asymmetry (``tilt``) plus a small sharpness bonus. The device is
+    moved back to the best angle and its absolute encoder reading is captured.
+    Returns the best observation augmented with ``zero_abs_deg`` and all
+    ``observations``. Raises if the board is never found.
+    """
     axis = axis.upper()
     best = None
     observations = []
@@ -570,11 +711,22 @@ def refine_axis_zero(g: IceGimbal, cap, axis: str, scan_values: list[float], boa
 
 
 def calibrate_yaw_scale(g: IceGimbal, cap, board_cols: int, board_rows: int, square_size_mm: float, settle_seconds: float, flush_count: int, yaw_targets: list[float], debug_dir: Path, board_size_candidates, roi_frac, camera_matrix, dist_coeffs, post_move_capture_delay: float = 0.30, min_valid: int = 2, nominal_yaw_steps_per_rev: float = 2048.0, min_bootstrap_steps_per_rev: float = 10.0) -> dict:
+    """Calibrate yaw steps-per-revolution and direction from observed vs commanded rotation.
+
+    Commands a series of yaw angles, measures the board's image-plane rotation
+    relative to the yaw-zero baseline, rejects outliers, and linearly fits observed
+    vs commanded angle. The fitted slope rescales the (possibly bootstrapped)
+    effective YSPR and its sign gives the direction. If yaw was bootstrapped to a
+    nominal value and calibration cannot proceed, the original YSPR is restored.
+    Returns a result dict with ``success`` plus either the fit or a ``reason``.
+    """
     current = g.get_status_raw()
     current_yspr = float(current.yaw_steps_per_rev)
     effective_yspr = current_yspr
     bootstrap_applied = False
 
+    # If the device has no sane YSPR yet, bootstrap a nominal value so commanded
+    # yaw moves actually rotate (restored later if calibration fails).
     if (not math.isfinite(effective_yspr)) or abs(effective_yspr) < float(min_bootstrap_steps_per_rev):
         effective_yspr = float(nominal_yaw_steps_per_rev)
         g.set_calibration_value("YSPR", effective_yspr)
@@ -637,6 +789,7 @@ def calibrate_yaw_scale(g: IceGimbal, cap, board_cols: int, board_rows: int, squ
         }
 
         if obs.found:
+            # Board rotation relative to yaw-zero, then resolve the 180-deg ambiguity toward the command.
             observed_raw = float(unwrap_angle_deg(float(obs.rz_deg) - base_rz))
             observed = choose_wrapped_angle_near_target(observed_raw, float(y_cmd))
             rec["observed_raw_deg"] = observed_raw
@@ -666,6 +819,7 @@ def calibrate_yaw_scale(g: IceGimbal, cap, board_cols: int, board_rows: int, squ
             g.set_calibration_value("YSPR", current_yspr)
         return {"success": False, "reason": "Not enough valid observations after filtering.", "samples": attempts}
 
+    # Linear fit of observed vs commanded yaw; slope near 1 means YSPR is already correct.
     m, b = np.polyfit(x, y, 1)
 
     if abs(float(m)) < 0.3:
@@ -785,9 +939,17 @@ def settle_camera_for_calibration(
 
 
 def main() -> None:
+    """CLI entry point: parse args, connect to the gimbal, run the selected mode, write the summary.
+
+    Loads config and board/scan/camera parameters, connects to the device and
+    verifies its filesystem is mounted, then dispatches on ``--mode`` (see the
+    module docstring). For non-verify modes it tunes motion and/or runs the
+    camera geometry calibration, homes, reads back settings, saves them to the
+    firmware, and turns the light off. Always writes the summary JSON at the end.
+    """
     parser = argparse.ArgumentParser(description="Machine-first calibration: tune motion from analogue traces, then calibrate pitch/roll zero and yaw from pure 2D checkerboard geometry (no intrinsics / no solvePnP).")
-    parser.add_argument("--config", type=str, default="config/calibration_config.json")
-    parser.add_argument("--mode", type=str, default="full", choices=["tune_motion", "calibrate_geometry", "full", "verify", "tune_only"])
+    parser.add_argument("--config", type=str, default="config/calibration_config.json", help="Path to the calibration config JSON.")
+    parser.add_argument("--mode", type=str, default="full", choices=["tune_motion", "calibrate_geometry", "full", "verify", "tune_only"], help="Which calibration stage(s) to run.")
     args = parser.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))

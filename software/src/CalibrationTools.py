@@ -1,3 +1,45 @@
+"""Calibration toolkit for the optical fabric-analyser instrument.
+
+The instrument images a fabric sample mounted on a motorised gimbal (the
+``IceGimbal``) under controlled lighting. Calibrating it is a five-stage
+pipeline; each stage consumes captured images and writes a self-describing
+artefact that later stages (and the runtime) load through
+``ImageTools.SystemCalibration``.
+
+The five calibration stages
+----------------------------
+1. Camera intrinsics: a 9x9 checkerboard is imaged from many gimbal poses and
+   OpenCV recovers the camera matrix and distortion coefficients.
+   Produced by ``calibrate_intrinsics`` -> ``intrinsics.npz``.
+2. Ring-boundary detection: the bright sample-disk rim is located per pose and
+   reduced to a single global circular crop model in the rectified frame.
+   Produced by ``calibrate_boundary_from_images`` -> ``boundary.npz``.
+3. Dense homography: a per-pose planar homography maps each captured
+   checkerboard onto a fixed, centred canonical grid.
+   Produced by ``calibrate_homography_from_images`` -> ``homography.npz``.
+4. Machine-axis zeroing and yaw-scale: the reference-pose ellipse angle and the
+   yaw sign / mount offset are recorded so machine axes align with image axes.
+   These machine-frame parameters are derived inside the boundary stage (from
+   the 0/0/0 reference pose) and carried in ``boundary.npz``; the boundary
+   summary JSON also records them for inspection.
+5. Merge: the intrinsics, homography and boundary artefacts are combined into a
+   single runtime calibration.
+   Produced by ``build_full_system_calibration`` -> ``full_system_calibration.npz``.
+
+Capture helpers (drive the gimbal and save raw + debug frames):
+``capture_intrinsics_with_machine``, ``capture_homography_with_machine`` and
+``capture_boundary_with_machine``.
+
+Other key public helpers
+-------------------------
+- ``generate_serpentine_positions``: yields (yaw, pitch, roll) targets in a
+  boustrophedon/serpentine order so the gimbal never has to fully rewind an
+  axis between adjacent samples (minimises travel/backlash during capture).
+- ``build_object_points`` / ``normalize_checker_corners_top_left``: checkerboard
+  object-point construction and deterministic corner-ordering helpers used by
+  the detection routines.
+"""
+
 from __future__ import annotations
 
 import json
@@ -15,7 +57,6 @@ from .ImageTools import (
     CameraConfig,
     SystemCalibration,
     capture_single_frame,
-    detect_disk_simple,
     disk_result_from_ellipse_params,
     draw_disk_debug_overlay,
     ensure_dir,
@@ -26,7 +67,14 @@ from .ImageTools import (
 )
 
 
+# =============================================================================
+# Checkerboard geometry and corner-ordering helpers
+# =============================================================================
+
+
 def build_object_points(cols: int, rows: int, square_size_mm: float) -> np.ndarray:
+    """Return the planar 3-D object points (Z=0) for a ``cols`` x ``rows`` inner-corner
+    checkerboard, spaced ``square_size_mm`` apart, in row-major order (shape (N, 3))."""
     objp = np.zeros((rows * cols, 3), np.float32)
     grid = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2)
     objp[:, :2] = grid * square_size_mm
@@ -94,6 +142,13 @@ def generate_serpentine_positions(
     pitch_angles: tuple[int, ...],
     roll_angles: tuple[int, ...],
 ) -> Iterator[tuple[int, int, int]]:
+    """Yield (yaw, pitch, roll) targets in serpentine (boustrophedon) order.
+
+    The pitch sweep reverses on every other yaw step, and the roll sweep
+    reverses on every other pitch step, so consecutive poses stay adjacent in
+    the target grid. This minimises gimbal travel and axis reversals during a
+    capture run compared with a plain nested-loop raster.
+    """
     for iy, y in enumerate(yaw_angles):
         pitch_seq = pitch_angles if iy % 2 == 0 else tuple(reversed(pitch_angles))
         for ip, p in enumerate(pitch_seq):
@@ -106,8 +161,17 @@ def _detect_checkerboard_sb(
     gray: np.ndarray,
     board_size: tuple[int, int],
 ) -> tuple[bool, Optional[np.ndarray], str]:
+    """Detect checkerboard inner corners in a grayscale image.
+
+    Tries the accurate ``findChessboardCornersSB`` detector first, then falls
+    back to the classic adaptive-threshold detector with sub-pixel refinement.
+    Corners are normalised to a canonical top-left, row-major ordering.
+    Returns (found, corners_or_None, detector_label) where the label is
+    "SB", "classic" or "none".
+    """
     board_cols, board_rows = board_size
 
+    # Preferred: sector-based detector, robust to blur and uneven lighting.
     found, corners = cv2.findChessboardCornersSB(
         gray,
         board_size,
@@ -117,6 +181,7 @@ def _detect_checkerboard_sb(
         corners = normalize_checker_corners_top_left(corners, board_rows, board_cols)
         return True, corners, "SB"
 
+    # Fallback: classic detector plus explicit sub-pixel corner refinement.
     found, corners = cv2.findChessboardCorners(
         gray,
         board_size,
@@ -134,11 +199,13 @@ def _detect_checkerboard_sb(
 
 
 def _corners_to_grid(corners: np.ndarray, board_size: tuple[int, int]) -> np.ndarray:
+    """Reshape flat OpenCV corners (N,1,2) into a (rows, cols, 1, 2) grid."""
     cols, rows = board_size
     return corners.reshape(rows, cols, 1, 2).copy()
 
 
 def _grid_to_corners(grid: np.ndarray) -> np.ndarray:
+    """Flatten a corner grid back to OpenCV's (N,1,2) float32 layout."""
     return grid.reshape(-1, 1, 2).astype(np.float32)
 
 
@@ -146,6 +213,12 @@ def _corner_ordering_variants(
     corners: np.ndarray,
     board_size: tuple[int, int],
 ) -> list[tuple[str, np.ndarray]]:
+    """Return the four row/column flip variants of a corner set.
+
+    Checkerboard detection is rotationally ambiguous, so downstream code tries
+    each labelled variant ("orig"/"flip_cols"/"flip_rows"/"flip_both") and keeps
+    whichever produces the most self-consistent geometry.
+    """
     grid = _corners_to_grid(corners, board_size)
     return [
         ("orig", _grid_to_corners(grid)),
@@ -161,6 +234,13 @@ def _expected_edge_strength_score(
     search_half_width_px: int = 18,
     num_angles: int = 240,
 ) -> tuple[float, Optional[dict[str, float]]]:
+    """Score how well a candidate disk ellipse agrees with the visible rim.
+
+    Refines the candidate against the imaged rim, then returns a negative
+    penalty (higher is better) weighting centre agreement more heavily than
+    axis-length agreement, plus the refined ellipse params. Returns
+    (-1e12, None) if refinement is not possible.
+    """
     initial_disk = disk_result_from_ellipse_params(
         center_xy=(ellipse_params["center_x_px"], ellipse_params["center_y_px"]),
         major_diam_px=ellipse_params["major_diam_px"],
@@ -219,6 +299,13 @@ def _solve_checkerboard_pose_with_ordering_and_rim(
     square_size_mm: float,
     disk_diameter_mm: float,
 ) -> tuple[Optional[dict[str, float]], str]:
+    """Pick the corner-ordering variant that yields the best rectified rim fit.
+
+    For each ordering variant the checkerboard is used only to estimate the
+    planar warp; the disk rim is then fitted in the rectified view. Returns the
+    best (ellipse_params, variant_name), scoring by how circular the rectified
+    fit is (minor/major axis ratio).
+    """
     # Try ordering variants. For each, use the checkerboard only to estimate the plane warp,
     # then fit the visible rim in the rectified plane view.
     best_variant = "orig"
@@ -450,6 +537,13 @@ def _project_disk_ellipse_from_checkerboard_pose(
     disk_diameter_mm: float,
     num_circle_points: int = 180,
 ) -> dict[str, float]:
+    """Project the sample-disk circle into the image using a known board pose.
+
+    Given a checkerboard pose (``rvec``/``tvec``) and camera calibration, the
+    disk (centred on the board, ``disk_diameter_mm`` across) is sampled as a 3-D
+    circle, projected, and fitted as an ellipse. Returns the ellipse params in
+    image pixels. Used by the legacy checkerboard-based boundary path.
+    """
     center_x_mm = 0.5 * (board_cols - 1) * square_size_mm
     center_y_mm = 0.5 * (board_rows - 1) * square_size_mm
     radius_mm = 0.5 * disk_diameter_mm
@@ -487,6 +581,8 @@ def _draw_boundary_checkerboard_debug(
     ellipse_params: Optional[dict[str, float]],
     status_text: str,
 ) -> np.ndarray:
+    """Draw detected corners, the projected disk ellipse and a status caption
+    onto a copy of the frame (debug overlay for the legacy boundary path)."""
     out = image_bgr.copy()
     if corners is not None:
         cv2.drawChessboardCorners(out, board_size, corners, True)
@@ -503,6 +599,11 @@ def _draw_boundary_checkerboard_debug(
     return out
 
 
+# =============================================================================
+# Stage 1 - Camera intrinsics (produces intrinsics.npz)
+# =============================================================================
+
+
 def capture_intrinsics_with_machine(
     images_dir: Path,
     debug_dir: Path,
@@ -516,6 +617,12 @@ def capture_intrinsics_with_machine(
     flush_count: int = 5,
     image_format: str = "png",
 ) -> None:
+    """Capture raw intrinsics images by sweeping the gimbal in serpentine order.
+
+    Drives the ``IceGimbal`` through every (yaw, pitch, roll) target, saving one
+    frame per pose plus a checkerboard-detection debug overlay. Does not compute
+    the calibration itself; the saved images feed ``calibrate_intrinsics``.
+    """
     ensure_dir(images_dir)
     ensure_dir(debug_dir)
 
@@ -568,6 +675,8 @@ def capture_intrinsics_with_machine(
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 overlay = frame.copy()
                 found_any = False
+                # Preview only: try several common board sizes so the operator
+                # gets feedback even if the exact board size is misconfigured.
                 tried_sizes = [(9, 6), (7, 7), (9, 9), (8, 6)]
                 for board_size in tried_sizes:
                     found, corners = cv2.findChessboardCorners(
@@ -612,6 +721,13 @@ def calibrate_intrinsics(
     board_rows: int,
     square_size_mm: float,
 ) -> None:
+    """Stage 1: compute camera intrinsics from captured checkerboard images.
+
+    Detects the board in each image, runs ``cv2.calibrateCamera``, records the
+    per-view reprojection error, and writes the camera matrix / distortion
+    coefficients to ``intrinsics.npz`` (plus a JSON summary). Requires at least
+    8 valid views.
+    """
     ensure_dir(debug_dir)
     image_paths = sorted(
         [p for p in images_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}]
@@ -700,269 +816,15 @@ def calibrate_intrinsics(
     summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
-
+# =============================================================================
+# Stage 2 - Ring-boundary detection helpers (produces boundary.npz)
+# =============================================================================
 
 
 def _summarise_boundary_pose_table(rows: list[dict[str, float | int | str | bool]]) -> dict[str, object]:
-    valid = [r for r in rows if r.get("boundary_projected", False)]
-    unique_targets = sorted({(int(r.get("yaw_target_deg", 0)), int(r.get("pitch_target_deg", 0)), int(r.get("roll_target_deg", 0))) for r in rows})
-    valid_targets = {(int(r.get("yaw_target_deg", 0)), int(r.get("pitch_target_deg", 0)), int(r.get("roll_target_deg", 0))) for r in valid}
-    missing = [
-        {"yaw_target_deg": y, "pitch_target_deg": p, "roll_target_deg": r}
-        for (y, p, r) in unique_targets if (y, p, r) not in valid_targets
-    ]
-    out = {
-        "missing_pose_count": len(missing),
-        "missing_poses": missing,
-        "interpolated_pose_count_estimate": len(missing),
-    }
-    if valid:
-        centers_x = np.array([float(r["center_x_px"]) for r in valid], dtype=np.float64)
-        centers_y = np.array([float(r["center_y_px"]) for r in valid], dtype=np.float64)
-        major = np.array([float(r["major_diam_px"]) for r in valid], dtype=np.float64)
-        minor = np.array([float(r["minor_diam_px"]) for r in valid], dtype=np.float64)
-        out["global_stats"] = {
-            "center_x_std_px": float(np.std(centers_x)),
-            "center_y_std_px": float(np.std(centers_y)),
-            "major_diam_range_px": [float(np.min(major)), float(np.max(major))],
-            "minor_diam_range_px": [float(np.min(minor)), float(np.max(minor))],
-        }
-    return out
-
-
-
-
-
-
-def _pose_prior_from_machine(
-    image_shape: tuple[int, int],
-    pitch_deg: float,
-    roll_deg: float,
-) -> dict[str, float]:
-    """
-    Build a deliberately oversized approximate ellipse from the commanded machine orientation.
-    This is only a search prior for the ray casting, not the final fitted boundary.
-    """
-    h, w = image_shape[:2]
-    cx = 0.5 * w
-    cy = 0.5 * h
-
-    # Base apparent disk size for this camera/setup.
-    base_major = 0.43 * w
-
-    # Combined tilt magnitude controls apparent minor axis shrinkage.
-    tilt_mag = float(np.hypot(pitch_deg, roll_deg))
-    tilt_mag = min(tilt_mag, 70.0)
-    minor_scale = max(0.52, math.cos(math.radians(0.95 * tilt_mag)))
-
-    major = 2 * base_major
-    minor = 2 * base_major * minor_scale
-
-    # Approximate orientation from machine pitch/roll direction.
-    # This is a prior only; final ellipse comes from ray-hit points.
-    angle = float((math.degrees(math.atan2(roll_deg if abs(roll_deg) > 1e-6 else 0.0,
-                                           pitch_deg if abs(pitch_deg) > 1e-6 else 1e-6)) + 90.0) % 180.0)
-
-    return {
-        "center_x_px": float(cx),
-        "center_y_px": float(cy),
-        "major_diam_px": float(major),
-        "minor_diam_px": float(minor),
-        "ellipse_angle_deg": float(angle),
-    }
-
-
-def _ellipse_radius_at_angle(major_diam_px: float, minor_diam_px: float, theta_rel: float) -> float:
-    a = max(1e-6, 0.5 * float(major_diam_px))
-    b = max(1e-6, 0.5 * float(minor_diam_px))
-    ct = math.cos(theta_rel)
-    st = math.sin(theta_rel)
-    denom = math.sqrt((b * ct) ** 2 + (a * st) ** 2)
-    if denom < 1e-9:
-        return max(a, b)
-    return (a * b) / denom
-
-
-def _boundary_by_machine_pose_rays(
-    image_bgr: np.ndarray,
-    pitch_deg: float,
-    roll_deg: float,
-) -> tuple[Optional[dict[str, float]], dict[str, object]]:
-    """
-    Use machine orientation to form an oversized ellipse prior.
-    Cast rays FROM THE CENTER toward the edge of that oversized ellipse and only
-    use ray-hit points to determine the final boundary ellipse.
-    """
-    h, w = image_bgr.shape[:2]
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (9, 9), 1.5)
-    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
-
-    prior = _pose_prior_from_machine((h, w), pitch_deg, roll_deg)
-    cx = float(prior["center_x_px"])
-    cy = float(prior["center_y_px"])
-    major = float(prior["major_diam_px"])
-    minor = float(prior["minor_diam_px"])
-    angle_deg = float(prior["ellipse_angle_deg"])
-    angle_rad = math.radians(angle_deg)
-
-    ray_pts: list[tuple[float, float]] = []
-    ray_scores: list[float] = []
-    ray_segments: list[tuple[tuple[int, int], tuple[int, int]]] = []
-
-    for theta in np.linspace(0.0, 2.0 * np.pi, 240, endpoint=False):
-        ux = math.cos(theta)
-        uy = math.sin(theta)
-
-        theta_rel = theta - angle_rad
-        r_prior = _ellipse_radius_at_angle(major, minor, theta_rel)
-
-        # Search only near the oversized prior edge.
-        r_start = max(10, int(0.84 * r_prior))
-        r_end = min(int(1.08 * r_prior), int(0.95 * np.hypot(w, h)))
-
-        ray_segments.append(((int(round(cx)), int(round(cy))),
-                             (int(round(cx + ux * r_end)), int(round(cy + uy * r_end)))))
-
-        best_score = -1e9
-        best_pt = None
-
-        for r in range(r_start, r_end + 1):
-            x = cx + ux * r
-            y = cy + uy * r
-            ix = int(round(x))
-            iy = int(round(y))
-            if ix < 2 or ix >= w - 2 or iy < 2 or iy >= h - 2:
-                continue
-
-            radial_grad = abs(float(gx[iy, ix] * ux + gy[iy, ix] * uy))
-            grad_mag = float((gx[iy, ix] ** 2 + gy[iy, ix] ** 2) ** 0.5)
-
-            in_r = max(0, r - 6)
-            out_r = min(r_end, r + 6)
-            in_x = int(round(cx + ux * in_r))
-            in_y = int(round(cy + uy * in_r))
-            out_x = int(round(cx + ux * out_r))
-            out_y = int(round(cy + uy * out_r))
-
-            if 0 <= in_x < w and 0 <= in_y < h and 0 <= out_x < w and 0 <= out_y < h:
-                contrast = float(gray[in_y, in_x]) - float(gray[out_y, out_x])
-            else:
-                contrast = 0.0
-
-            score = 1.35 * radial_grad + 0.8 * grad_mag + 1.15 * max(0.0, contrast)
-
-            # If scores are similar, prefer the OUTER hit.
-            if score > best_score + 1e-6 or (best_pt is not None and score >= 0.92 * best_score and r > np.hypot(best_pt[0] - cx, best_pt[1] - cy)):
-                best_score = score
-                best_pt = (float(x), float(y))
-
-        if best_pt is not None and best_score > 28.0:
-            ray_pts.append(best_pt)
-            ray_scores.append(best_score)
-
-    if len(ray_pts) < 30:
-        dbg = {
-            "prior": prior,
-            "ray_segments": ray_segments,
-            "ray_points": [],
-            "used_points": [],
-            "reason": f"too few ray points: {len(ray_pts)}",
-        }
-        return None, dbg
-
-    pts = np.array(ray_pts, dtype=np.float32)
-    scores = np.array(ray_scores, dtype=np.float32)
-
-    # Robust cleanup around the known center.
-    radii = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-    med_r = float(np.median(radii))
-    mad_r = float(np.median(np.abs(radii - med_r))) + 1e-6
-    keep = np.abs(radii - med_r) < max(10.0, 2.5 * mad_r)
-    keep &= scores >= np.quantile(scores, 0.30)
-    pts2 = pts[keep]
-    if pts2.shape[0] < 20:
-        pts2 = pts
-
-    try:
-        (fx, fy), (d1, d2), fangle = cv2.fitEllipse(pts2.reshape(-1, 1, 2))
-    except cv2.error:
-        dbg = {
-            "prior": prior,
-            "ray_segments": ray_segments,
-            "ray_points": [tuple(map(float, p)) for p in pts],
-            "used_points": [tuple(map(float, p)) for p in pts2],
-            "reason": "fitEllipse failed",
-        }
-        return None, dbg
-
-    major_fit = float(max(d1, d2))
-    minor_fit = float(min(d1, d2))
-    angle_fit = float(fangle if d1 >= d2 else (fangle + 90.0))
-
-    ellipse_params = {
-        "center_x_px": float(fx),
-        "center_y_px": float(fy),
-        "major_diam_px": major_fit,
-        "minor_diam_px": minor_fit,
-        "ellipse_angle_deg": float(angle_fit % 180.0),
-        "circle_radius_mm": 50.0,
-    }
-    dbg = {
-        "prior": prior,
-        "ray_segments": ray_segments,
-        "ray_points": [tuple(map(float, p)) for p in pts],
-        "used_points": [tuple(map(float, p)) for p in pts2],
-        "reason": "",
-    }
-    return ellipse_params, dbg
-
-
-def _draw_boundary_machine_rays_debug(
-    image_bgr: np.ndarray,
-    ellipse_params: Optional[dict[str, float]],
-    debug_state: dict[str, object],
-    status_text: str,
-) -> np.ndarray:
-    out = image_bgr.copy()
-
-    prior = debug_state.get("prior", None)
-    if isinstance(prior, dict):
-        try:
-            pcx = int(round(float(prior.get("center_x_px", out.shape[1] * 0.5))))
-            pcy = int(round(float(prior.get("center_y_px", out.shape[0] * 0.5))))
-            pmaj = int(round(float(prior.get("major_diam_px", 0.0)) / 2.0))
-            pmin = int(round(float(prior.get("minor_diam_px", 0.0)) / 2.0))
-            pang = float(prior.get("ellipse_angle_deg", 0.0))
-            if pmaj > 0 and pmin > 0:
-                cv2.ellipse(out, (pcx, pcy), (pmaj, pmin), pang, 0, 360, (255, 0, 0), 2)
-        except Exception:
-            pass
-
-    for pt in debug_state.get("ray_points", []) or []:
-        try:
-            x, y = pt
-            cv2.circle(out, (int(round(float(x))), int(round(float(y)))), 3, (0, 0, 255), -1)
-        except Exception:
-            pass
-
-    if ellipse_params is not None and isinstance(ellipse_params, dict):
-        try:
-            ecx = int(round(float(ellipse_params.get("center_x_px", 0.0))))
-            ecy = int(round(float(ellipse_params.get("center_y_px", 0.0))))
-            emaj = int(round(float(ellipse_params.get("major_diam_px", 0.0)) / 2.0))
-            emin = int(round(float(ellipse_params.get("minor_diam_px", 0.0)) / 2.0))
-            eang = float(ellipse_params.get("ellipse_angle_deg", 0.0))
-            if emaj > 0 and emin > 0:
-                cv2.ellipse(out, (ecx, ecy), (emaj, emin), eang, 0, 360, (0, 255, 0), 2)
-        except Exception:
-            pass
-
-    cv2.putText(out, status_text, (20, out.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA)
-    return out
-
-def _summarise_boundary_pose_table(rows: list[dict[str, float | int | str | bool]]) -> dict[str, object]:
+    """Summarise a boundary pose table: list target poses with no valid
+    detection and report global spread stats (centre std and axis-length
+    ranges) over the valid detections."""
     valid = [r for r in rows if r.get("boundary_projected", False)]
     unique_targets = sorted({(int(r.get("yaw_target_deg", 0)), int(r.get("pitch_target_deg", 0)), int(r.get("roll_target_deg", 0))) for r in rows})
     valid_targets = {(int(r.get("yaw_target_deg", 0)), int(r.get("pitch_target_deg", 0)), int(r.get("roll_target_deg", 0))) for r in valid}
@@ -1034,6 +896,8 @@ def _pose_prior_from_machine(
 
 
 def _ellipse_radius_at_angle(major_diam_px: float, minor_diam_px: float, theta_rel: float) -> float:
+    """Polar radius of an ellipse at angle ``theta_rel`` relative to its major axis.
+    Used to place the ray-search band along the tilted prior ellipse."""
     a = max(1e-6, 0.5 * float(major_diam_px))
     b = max(1e-6, 0.5 * float(minor_diam_px))
     ct = math.cos(theta_rel)
@@ -1186,6 +1050,9 @@ def _draw_boundary_machine_rays_debug(
     debug_state: dict[str, object],
     status_text: str,
 ) -> np.ndarray:
+    """Debug overlay for the machine-pose ray boundary finder: draws the prior
+    ellipse (blue), the ray-hit points (red), the fitted ellipse (green) and a
+    status caption onto a copy of the frame."""
     out = image_bgr.copy()
 
     prior = debug_state.get("prior", None)
@@ -1227,6 +1094,13 @@ def _draw_boundary_machine_rays_debug(
 def _detect_yellow_blob_ellipse(
     image_bgr: np.ndarray,
 ) -> tuple[Optional[dict[str, float]], dict[str, object]]:
+    """Detect the yellow sample disk and fit an ellipse to it.
+
+    HSV-thresholds a broad yellow range, cleans the mask morphologically, then
+    fits an ellipse to the best contour (scored by area, ellipse fill ratio and
+    proximity to the image centre). Returns (ellipse_params_or_None, debug_state).
+    This is the detector used by the current (non-legacy) boundary stage.
+    """
     h, w = image_bgr.shape[:2]
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
 
@@ -1291,6 +1165,8 @@ def _draw_boundary_blob_debug(
     debug_state: dict[str, object],
     status_text: str,
 ) -> np.ndarray:
+    """Debug overlay for the yellow-blob detector: tints the mask, draws the
+    selected contour and fitted ellipse, and adds a status caption."""
     out = image_bgr.copy()
 
     mask = debug_state.get("mask", None)
@@ -1316,6 +1192,11 @@ def _draw_boundary_blob_debug(
     return out
 
 
+# =============================================================================
+# Stage 3 - Dense homography, and boundary/homography capture routines
+# =============================================================================
+
+
 def capture_homography_with_machine(
     images_dir: Path,
     debug_dir: Path,
@@ -1331,6 +1212,11 @@ def capture_homography_with_machine(
     flush_count: int = 5,
     image_format: str = "png",
 ) -> None:
+    """Capture raw homography images by sweeping the gimbal in serpentine order.
+
+    Saves one checkerboard frame per (yaw, pitch, roll) pose plus a detection
+    debug overlay. The images feed ``calibrate_homography_from_images``.
+    """
     ensure_dir(images_dir)
     ensure_dir(debug_dir)
 
@@ -1405,6 +1291,11 @@ def capture_boundary_with_machine(
     flush_count: int = 5,
     image_format: str = "png",
 ) -> None:
+    """Capture raw boundary images by sweeping the gimbal in serpentine order.
+
+    Saves one frame per (yaw, pitch, roll) pose plus a yellow-blob detection
+    debug overlay. The images feed ``calibrate_boundary_from_images``.
+    """
     ensure_dir(images_dir)
     ensure_dir(debug_dir)
 
@@ -1484,6 +1375,15 @@ def calibrate_homography_from_images(
     reference_pitch_deg: float = 0.0,
     reference_roll_deg: float = 0.0,
 ) -> None:
+    """Stage 3: fit a per-pose homography onto a fixed canonical grid.
+
+    For each captured image the pose is parsed from the filename, the
+    checkerboard is detected (in the raw frame, or the undistorted frame if
+    intrinsics are supplied), and a homography is solved that maps its corners
+    onto a single centred canonical grid whose square size is fixed by the
+    reference pose (or the median observed spacing). Writes the per-pose
+    homography table to ``homography.npz`` plus a JSON summary.
+    """
     ensure_dir(debug_dir)
 
     image_paths = sorted(
@@ -1513,6 +1413,8 @@ def calibrate_homography_from_images(
     image_height = -1
 
     def _estimate_step_px(src_grid: np.ndarray) -> float:
+        """Mean detected checkerboard square spacing (pixels) from a corner grid,
+        averaging row-direction and column-direction neighbour distances."""
         row_steps = []
         col_steps = []
         for rr in range(board_rows):
@@ -1645,6 +1547,8 @@ def calibrate_homography_from_images(
         debug_name = d["debug_name"]
         out = d["out"]
 
+        # Exact (method=0, all-points) homography from detected corners to the
+        # shared canonical grid; RMS reprojection error is recorded per pose.
         H, mask = cv2.findHomography(src_pts, dst_pts, method=0)
         if H is None:
             out["reason"] = "homography solve failed"
@@ -1768,6 +1672,15 @@ def calibrate_boundary_from_images(
     global_crop_radius_scale: float = 1.0,
     global_crop_margin_px: float = 0.0,
 ) -> None:
+    """Stage 2: detect the sample-disk boundary and derive a global crop model.
+
+    Each image is undistorted (if intrinsics given) and rectified via its
+    matching homography, then the yellow disk ellipse is detected. The per-pose
+    centres/radii are reduced (median or mean) to one ``rectified_global_circle_crop``
+    model, and the reference (0/0/0) pose fixes the machine-frame parameters
+    (ellipse reference angle, yaw sign, mount offset). Writes ``boundary.npz``
+    plus a JSON summary.
+    """
     ensure_dir(debug_dir)
 
     image_paths = sorted(
@@ -1965,162 +1878,10 @@ def calibrate_boundary_from_images(
     summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
-def calibrate_boundary_with_machine_legacy(
-    images_dir: Path,
-    debug_dir: Path,
-    output_file: Path,
-    summary_file: Path,
-    light_percent: float,
-    settle_seconds: float,
-    yaw_angles: tuple[int, ...],
-    pitch_angles: tuple[int, ...],
-    roll_angles: tuple[int, ...],
-    axis_rotation_mode: str,
-    cam_cfg: CameraConfig,
-    intrinsics_file: Optional[Path] = None,
-    board_cols: int = 9,
-    board_rows: int = 9,
-    square_size_mm: float = 10.0,
-    disk_diameter_mm: float = 100.0,
-    flush_count: int = 5,
-) -> None:
-    ensure_dir(images_dir)
-    ensure_dir(debug_dir)
-
-    calibration = SystemCalibration.load(intrinsics_file) if intrinsics_file and intrinsics_file.exists() else None
-    homography_calibration = SystemCalibration.load(homography_file) if homography_file and homography_file.exists() else None
-    if calibration is None or calibration.camera_matrix is None or calibration.dist_coeffs is None:
-        raise RuntimeError("Boundary calibration now requires a valid intrinsics calibration file.")
-
-    board_size = (int(board_cols), int(board_rows))
-    object_points = build_object_points(board_cols, board_rows, square_size_mm)
-    cap = open_camera(cam_cfg)
-
-    results: list[dict[str, float | int | str | bool]] = []
-    try:
-        with IceGimbal(auto_connect=True, timeout=1.0, move_timeout=25.0, reset_delay_s=2.0) as g:
-            print("Boundary calibration handshake:", g.handshake("boundary_calibration_checkerboard"))
-            g.set_light(light_percent)
-            frozen = stabilise_camera_settings(cap, cam_cfg)
-            print(f"Frozen settings: {frozen}")
-            g.zero_yaw()
-
-            total_positions = len(yaw_angles) * len(pitch_angles) * len(roll_angles)
-            for idx, (yaw, pitch, roll) in enumerate(generate_serpentine_positions(yaw_angles, pitch_angles, roll_angles), start=1):
-                cmd_pitch, cmd_roll = map_sample_axes_to_gimbal(float(pitch), float(roll), rotation_mode=axis_rotation_mode)
-                print(f"[{idx}/{total_positions}] Y={yaw} P={pitch} R={roll} -> cmd P={cmd_pitch:.1f} R={cmd_roll:.1f}")
-                g.move(cmd_pitch, cmd_roll, float(yaw))
-                time.sleep(settle_seconds)
-
-                frame = capture_single_frame(cap, flush_count=flush_count)
-                frame = calibration.undistort(frame, crop=False)
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                found, corners, detector_name = _detect_checkerboard_sb(gray, board_size)
-                ellipse_params = None
-                reason = ""
-
-                if found and corners is not None:
-                    ok, rvec, tvec = cv2.solvePnP(
-                        object_points,
-                        corners,
-                        calibration.camera_matrix,
-                        calibration.dist_coeffs,
-                        flags=cv2.SOLVEPNP_ITERATIVE,
-                    )
-                    if ok:
-                        ellipse_params = _project_disk_ellipse_from_checkerboard_pose(
-                            rvec=rvec,
-                            tvec=tvec,
-                            camera_matrix=calibration.camera_matrix,
-                            dist_coeffs=calibration.dist_coeffs,
-                            board_cols=board_cols,
-                            board_rows=board_rows,
-                            square_size_mm=square_size_mm,
-                            disk_diameter_mm=disk_diameter_mm,
-                        )
-                    else:
-                        reason = "solvePnP failed"
-                else:
-                    reason = "checkerboard not found"
-
-                base = f"yaw{yaw:03d}_pitch{pitch:+03d}_roll{roll:+03d}"
-                raw_name = f"{base}_raw.webp"
-                debug_name = f"{base}_debug.webp"
-                save_webp(images_dir / raw_name, frame)
-                status_text = f"boundary=edge+ellipse checkerboard={detector_name}" if ellipse_params is not None else f"reject: {reason}"
-                debug_overlay = _draw_boundary_checkerboard_debug(frame, board_size, corners, ellipse_params, status_text)
-                save_webp(debug_dir / debug_name, debug_overlay)
-
-                row = {
-                    "yaw_target_deg": int(yaw),
-                    "pitch_target_deg": int(pitch),
-                    "roll_target_deg": int(roll),
-                    "checkerboard_found": bool(found),
-                    "boundary_projected": ellipse_params is not None,
-                    "detector_name": detector_name,
-                    "raw_file": raw_name,
-                    "debug_file": debug_name,
-                    "reason": reason,
-                }
-                if ellipse_params is not None:
-                    row.update(ellipse_params)
-                results.append(row)
-
-            g.home()
-            g.lights_off()
-    finally:
-        cap.release()
-
-    valid = [r for r in results if r.get("boundary_projected", False)]
-    if not valid:
-        raise RuntimeError("No valid checkerboard-based boundary calibrations were produced.")
-
-    ref_candidates = [r for r in valid if r["yaw_target_deg"] == 0 and r["pitch_target_deg"] == 0 and r["roll_target_deg"] == 0]
-    ref = ref_candidates[0] if ref_candidates else valid[0]
-
-    ellipse_reference_angle_deg = float(ref["ellipse_angle_deg"])
-    yaw_sign = -1.0
-    camera_mount_offset_deg = 0.0
-
-    np.savez(
-        str(output_file),
-        ellipse_reference_angle_deg=ellipse_reference_angle_deg,
-        yaw_sign=yaw_sign,
-        camera_mount_offset_deg=camera_mount_offset_deg,
-        axis_rotation_mode=axis_rotation_mode,
-        image_width=cam_cfg.width,
-        image_height=cam_cfg.height,
-        boundary_pose_table_json=json.dumps(valid),
-        board_cols=int(board_cols),
-        board_rows=int(board_rows),
-        square_size_mm=float(square_size_mm),
-        disk_diameter_mm=float(disk_diameter_mm),
-    )
-
-    summary = {
-        "output_file": str(output_file),
-        "valid_detection_count": len(valid),
-        "total_positions": len(results),
-        "ellipse_reference_angle_deg": ellipse_reference_angle_deg,
-        "yaw_sign": yaw_sign,
-        "camera_mount_offset_deg": camera_mount_offset_deg,
-        "axis_rotation_mode": axis_rotation_mode,
-        "board_cols": int(board_cols),
-        "board_rows": int(board_rows),
-        "square_size_mm": float(square_size_mm),
-        "disk_diameter_mm": float(disk_diameter_mm),
-        "method": method,
-        "global_crop_strategy": strategy,
-        "global_crop_radius_scale": float(global_crop_radius_scale),
-        "global_crop_margin_px": float(global_crop_margin_px),
-        "reference_pose": {
-            "yaw_target_deg": ref["yaw_target_deg"],
-            "pitch_target_deg": ref["pitch_target_deg"],
-            "roll_target_deg": ref["roll_target_deg"],
-        },
-        "results": results,
-    }
-    summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+# =============================================================================
+# Stage 5 - Merge into a full-system calibration (produces
+# full_system_calibration.npz)
+# =============================================================================
 
 
 def build_full_system_calibration(
@@ -2130,6 +1891,13 @@ def build_full_system_calibration(
     output_file: Path,
     summary_file: Path,
 ) -> None:
+    """Stage 5: merge the intrinsics, homography and boundary artefacts.
+
+    Loads whichever of the three ``.npz`` files exist, assembles a single
+    ``SystemCalibration`` (camera matrix/distortion, per-pose homography table,
+    boundary pose table, global crop model and machine-frame parameters), and
+    saves it to ``full_system_calibration.npz`` plus a JSON summary.
+    """
     intr = np.load(str(intrinsics_file), allow_pickle=True) if intrinsics_file and intrinsics_file.exists() else {}
     hom = np.load(str(homography_file), allow_pickle=True) if homography_file and homography_file.exists() else {}
     bnd = np.load(str(boundary_file), allow_pickle=True) if boundary_file and boundary_file.exists() else {}

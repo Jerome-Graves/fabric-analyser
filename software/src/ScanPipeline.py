@@ -1,3 +1,23 @@
+"""Two-phase scan orchestration: capture then process.
+
+``run_scan`` drives a full specimen scan given a :class:`ScanConfig`:
+
+  * **capture** (:func:`_capture_only`) walks the (yaw, pitch, roll) grid in
+    serpentine order, moves the gimbal, saves one lossless WebP per pose under
+    ``raw/``, and logs a metadata CSV row.
+  * **process** (:func:`_process_only`) reads each raw frame back and applies the
+    calibration (undistort -> homography -> ring mask), writing ``processed/`` and
+    ``debug/`` frames.
+
+Both phases resume automatically: already-captured or already-processed frames
+are detected on disk and skipped. A :class:`ScanProgress` object can be passed in
+so a GUI thread can watch progress while the scan runs on a worker thread.
+
+This module coordinates the other components; the actual serial I/O lives in
+:mod:`.IceGimbal`, the imaging/geometry in :mod:`.ImageTools`, and the pose
+ordering in :mod:`.CalibrationTools`.
+"""
+
 from __future__ import annotations
 
 import csv
@@ -13,10 +33,10 @@ from .IceGimbal import IceGimbal, IceGimbalError, IceGimbalProtocolError
 from .ImageTools import (
     CameraConfig,
     SystemCalibration,
+    capture_single_frame,
     ensure_dir,
     map_sample_axes_to_gimbal,
     open_camera,
-    process_pose_image,
     process_frame_with_pipeline,
     save_webp,
     stabilise_camera_settings,
@@ -26,6 +46,13 @@ from .CalibrationTools import generate_serpentine_positions
 
 @dataclass
 class ScanConfig:
+    """All parameters for one scan, loaded from ``config/scan_config.json``.
+
+    ``mode`` is ``"capture_only"``, ``"process_only"``, or ``"all"``. The
+    ``*_angles`` tuples define the pose grid; the camera fields configure
+    acquisition; ``calibration_file`` points at the merged
+    ``full_system_calibration.npz`` used during processing.
+    """
     mode: str
     output_root: str
     light_percent: float
@@ -153,6 +180,9 @@ def _write_metadata_header(writer):
 
 def _capture_only(cfg: ScanConfig, calibration: Optional[SystemCalibration], output_dir: Path,
                    stop_event=None, progress: Optional[ScanProgress] = None) -> None:
+    """Capture phase: connect, freeze camera settings, then for each pose move the
+    gimbal (with retries), capture a frame, and save it plus a metadata row.
+    Skips poses already on disk so an interrupted scan can resume."""
     raw_dir = output_dir / "raw"
     ensure_dir(raw_dir)
     metadata_path = output_dir / "metadata_capture.csv"
@@ -248,7 +278,7 @@ def _capture_only(cfg: ScanConfig, calibration: Optional[SystemCalibration], out
                     time.sleep(cfg.settle_seconds)
                     status = g.get_status()
 
-                    frame = process_pose_image.__globals__["capture_single_frame"](cap, flush_count=5)
+                    frame = capture_single_frame(cap, flush_count=5)
                     save_webp(raw_path, frame)
 
                     n_captured_this_run += 1
@@ -280,6 +310,9 @@ def _capture_only(cfg: ScanConfig, calibration: Optional[SystemCalibration], out
 
 def _process_only(cfg: ScanConfig, calibration: Optional[SystemCalibration], output_dir: Path,
                    stop_event=None, progress: Optional[ScanProgress] = None) -> None:
+    """Process phase: for each raw frame, parse its pose from the filename, apply
+    the calibration pipeline, and write the masked ``processed/`` image and a
+    ``debug/`` overlay. Skips frames whose debug output already exists."""
     raw_dir = output_dir / "raw"
     debug_dir = output_dir / "debug"
     processed_dir = output_dir / "processed"
@@ -374,6 +407,9 @@ def _process_only(cfg: ScanConfig, calibration: Optional[SystemCalibration], out
 
 
 def run_scan(cfg: ScanConfig, stop_event=None, progress: Optional[ScanProgress] = None) -> None:
+    """Entry point: load the calibration (if any) and dispatch the requested
+    phase(s). ``stop_event`` (a ``threading.Event``) lets a GUI cancel between
+    poses; ``progress`` receives live counts."""
     output_dir = Path(cfg.output_root)
     ensure_dir(output_dir)
 
