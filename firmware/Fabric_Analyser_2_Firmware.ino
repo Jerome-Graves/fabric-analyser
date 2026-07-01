@@ -1,10 +1,48 @@
+// =============================================================================
+//  Fabric Analyser -- ICEGIMBAL motion firmware
+// =============================================================================
+//
+//  Target : Raspberry Pi Pico 2 W (RP2350), Arduino-Pico core.
+//  Role   : drives the three-axis gimbal that rotates an ice thin-section
+//           between crossed polarisers, plus the backlight, and reports pose.
+//
+//  Axes
+//  ----
+//    Yaw   (Y) : specimen azimuth. Open-loop stepper; position is tracked in
+//                software as a logical commanded angle. Used for the 72-position
+//                flat rotation scan. Continuous 0..360 deg.
+//    Pitch (P) : forward tilt, closed-loop against an absolute analog encoder
+//                on ADC_PITCH. Range +/-45 deg. Used only for the 3-D extension.
+//    Roll  (R) : lateral tilt, closed-loop against the encoder on ADC_ROLL.
+//                Range +/-45 deg. Used only for the 3-D extension.
+//
+//  Pitch/roll moves use a two-phase strategy: step fast until within
+//  `approachWindowDeg` of the target, then "creep" slowly to settle. Position
+//  is confirmed by STABLE_READS consecutive readings within ANGLE_TOL.
+//
+//  Host interface: line-based ASCII over USB serial at 115200 baud. Every
+//  command is one line; replies start with "OK ..." on success or
+//  "ERR <reason>" on failure. See the protocol reference above loop().
+//
+//  Calibration (encoder zeros, yaw scale/direction, motion timing) persists to
+//  LittleFS in CAL_FILE as simple key=value lines, and is reloaded on boot.
+//
+//  IMPORTANT: the command strings, reply formats, pin map, and numeric
+//  constants below form the contract with the Python host software
+//  (software/src/IceGimbal.py). Do not change them without updating the host.
+// =============================================================================
+
 #include <Arduino.h>
 #include <TMCStepper.h>
 #include <LittleFS.h>
 
+// ---- Device identity (reported by ID / HELLO) -------------------------------
 constexpr const char* DEVICE_ID  = "ICEGIMBAL";
 constexpr const char* FW_VERSION = "1.3-pico2-motion";
 
+// ---- TMC2209 stepper drivers (shared UART bus) ------------------------------
+// All three drivers share one UART; each is addressed by its MS1/MS2-strapped
+// slave address (yaw=1, pitch=0, roll=2). R_SENSE matches the driver board.
 #define TMC_SERIAL Serial1
 constexpr uint32_t UART_BAUD = 115200;
 constexpr float R_SENSE = 0.11f;
@@ -13,18 +51,20 @@ TMC2209Stepper drvYaw(&TMC_SERIAL, R_SENSE, 1);
 TMC2209Stepper drvPitch(&TMC_SERIAL, R_SENSE, 0);
 TMC2209Stepper drvRoll(&TMC_SERIAL, R_SENSE, 2);
 
+// ---- GPIO pin map (STEP/DIR per axis, backlight PWM, encoder ADCs) -----------
 constexpr int STEP_YAW   = 4;
 constexpr int DIR_YAW    = 5;
 constexpr int STEP_PITCH = 12;
 constexpr int DIR_PITCH  = 13;
 constexpr int STEP_ROLL  = 8;
 constexpr int DIR_ROLL   = 9;
-constexpr int LIGHT_PWM_PIN = 14;
+constexpr int LIGHT_PWM_PIN = 14;       // LED light-box MOSFET gate
 constexpr uint32_t LIGHT_PWM_FREQ = 20000;
-constexpr int LIGHT_PWM_BITS = 12;
-constexpr int ADC_PITCH = 26;
-constexpr int ADC_ROLL  = 27;
+constexpr int LIGHT_PWM_BITS = 12;      // 0..4095 duty
+constexpr int ADC_PITCH = 26;           // absolute encoder, pitch
+constexpr int ADC_ROLL  = 27;           // absolute encoder, roll
 
+// ---- Per-axis microstepping and coil currents (mA) --------------------------
 constexpr int MICROSTEPS_YAW   = 4;
 constexpr int MICROSTEPS_PITCH = 32;
 constexpr int MICROSTEPS_ROLL  = 32;
@@ -35,6 +75,11 @@ constexpr int HOLD_PITCH_mA = 300;
 constexpr int RUN_ROLL_mA   = 400;
 constexpr int HOLD_ROLL_mA  = 100;
 
+// ---- Motion timing (step pulse width, fast/creep step periods) --------------
+// A move steps at the "fast" period until within the approach window of the
+// target, then switches to the slower "creep" period to settle without
+// overshoot. Values are microseconds per step; defaults are overridable at
+// runtime (SPD/CRP/APW commands) and persisted to flash.
 constexpr uint32_t STEP_PULSE_US = 3;
 constexpr uint32_t DEFAULT_STEP_PERIOD_PITCH_US = 1000;
 constexpr uint32_t DEFAULT_STEP_PERIOD_ROLL_US  = 1000;
@@ -53,13 +98,15 @@ constexpr bool INVERT_ROLL  = true;
 constexpr bool INVERT_YAW   = false;
 constexpr float DEFAULT_YAW_STEPS_PER_OUTPUT_REV = 100000.0f;
 
-constexpr int   AVG_SAMPLES  = 128;
-constexpr float EMA_ALPHA    = 0.1f;
-constexpr float ANGLE_TOL    = 1.5f;
-constexpr int   STABLE_READS = 5;
-constexpr uint32_t MOVE_TIMEOUT_MS = 20000;
-constexpr uint32_t TRACE_INTERVAL_MS = 8;
+// ---- Closed-loop control tuning (pitch/roll encoder feedback) ---------------
+constexpr int   AVG_SAMPLES  = 128;     // ADC reads averaged per sample
+constexpr float EMA_ALPHA    = 0.1f;    // exponential smoothing on encoder angle
+constexpr float ANGLE_TOL    = 1.5f;    // deg; "on target" threshold
+constexpr int   STABLE_READS = 5;       // consecutive in-tol reads to confirm settle
+constexpr uint32_t MOVE_TIMEOUT_MS = 20000;   // abort a move after this long
+constexpr uint32_t TRACE_INTERVAL_MS = 8;     // min spacing between TRACE samples
 
+// ---- Persistent calibration store (LittleFS) --------------------------------
 static const char* CAL_FILE = "/machine_cal.txt";
 
 struct AxisMotionProfile {
@@ -121,6 +168,8 @@ static uint16_t readADCavg(int pin) {
 static float readAbsDeg(int pin) { return norm360(readADCavg(pin) * (360.0f / 4096.0f)); }
 static float absToRel(float zeroAbs, float curAbs) { return shortestErr(curAbs, zeroAbs) * -1.0f; }
 
+// Read an encoder angle in degrees with exponential smoothing, handling the
+// 360->0 wrap so the filter does not jump when the angle crosses zero.
 static float readAbsDegFiltered(int pin, float& ema) {
   float raw = norm360(readADCavg(pin) * (360.0f / 4096.0f));
   if (ema < 0.0f) { ema = raw; return raw; }
@@ -183,6 +232,12 @@ static void emitTraceLine(uint32_t tMs, float measuredRelDeg, float errorDeg, ui
   Serial.print(" "); Serial.println((unsigned long)usedPeriodUs);
 }
 
+// Closed-loop move for a tilt axis (pitch or roll).
+// Steps toward `targetRel` (degrees relative to the calibrated zero) using the
+// two-phase fast/creep profile, reading the absolute encoder each iteration.
+// Returns true once settled (STABLE_READS consecutive reads within ANGLE_TOL),
+// or false on timeout / invalid zero. If `emitTrace` is set, streams per-step
+// TRACE lines for motion tuning.
 static bool moveToRelPRProfile(int stepPin, int dirPin, int adcPin, float zeroAbs, bool zeroValid, float targetRel, bool invertDir, const AxisMotionProfile& profile, bool emitTrace) {
   if (!zeroValid) return false;
   targetRel = constrain(targetRel, LIMIT_MIN, LIMIT_MAX);
@@ -229,6 +284,8 @@ static bool moveToRelPRProfile(int stepPin, int dirPin, int adcPin, float zeroAb
   return false;
 }
 
+// Yaw is open-loop: convert a signed angular delta into step pulses using the
+// calibrated steps-per-revolution and direction sign.
 static long yawDegToPulses(float deg) {
   float signedDeg = deg * float(yawDirectionSign < 0 ? -1 : 1);
   return lround((signedDeg / 360.0f) * yawStepsPerOutputRev);
@@ -438,6 +495,34 @@ void setup() {
   lightSetPercent(0.0f);
 }
 
+// -----------------------------------------------------------------------------
+//  Serial command reference (one command per line; replies "OK ..."/"ERR ...")
+// -----------------------------------------------------------------------------
+//  Handshake / query:
+//    PING                 -> PONG
+//    ID                   -> "<DEVICE_ID> <FW_VERSION>"
+//    HELLO [token]        -> "OK <DEVICE_ID> <FW_VERSION> [token]"
+//    STATUS               -> pose + light (relative degrees)
+//    STATUSRAW            -> pose + raw encoder angles + motion params
+//    MOTIONCFG            -> per-axis step/creep periods, approach windows, YSPR/YDIR
+//    FSINFO               -> filesystem ready/formatted/has-cal-file flags
+//    ADCRAW               -> averaged raw ADC counts for pitch/roll
+//  Motion:
+//    HOME                 -> move pitch/roll to 0 and yaw to 0
+//    M <p> <r> <y>        -> move all three axes (degrees)
+//    P <deg> / R <deg> / Y <deg>   -> move a single axis
+//    YZERO                -> define current yaw as 0
+//    TRACE P|R <deg>      -> move one tilt axis while streaming TRACE samples
+//    L <percent>          -> set backlight 0..100 %
+//  Calibration (persisted to flash):
+//    PZEROHERE / RZEROHERE        -> set encoder zero to current position
+//    CAL PZERO|RZERO|YSPR|YDIR <v>-> set a calibration value directly
+//    SPD P|R|Y <us>  CRP P|R <us>  APW P|R <deg>  -> motion tuning
+//    SAVE                 -> persist current settings
+//
+//  NOTE: command matching order below is significant -- specific commands are
+//  tested before the generic single-axis "<axis> <value>" form at the end.
+// -----------------------------------------------------------------------------
 void loop() {
   String cmd = readLine();
   if (!cmd.length()) return;
